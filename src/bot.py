@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 from urllib.request import urlopen, Request
 from telegram.error import BadRequest
+from telegram.request import HTTPXRequest
 from dotenv import load_dotenv
 from telegram import BotCommand, Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, CallbackQueryHandler, filters
@@ -980,6 +981,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     width=video_kwargs.get("width"),
                     height=video_kwargs.get("height"),
                     duration=video_kwargs.get("duration"),
+                    write_timeout=300.0,
+                    read_timeout=60.0,
                 )
                 record_telegram_upload("success", time.time() - t_upload_start)
             except BadRequest as e:
@@ -1099,6 +1102,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     width=video_kwargs.get("width"),
                     height=video_kwargs.get("height"),
                     duration=video_kwargs.get("duration"),
+                    write_timeout=300.0,
+                    read_timeout=60.0,
                 )
                 record_telegram_upload("success", time.time() - t_upload_start)
             except BadRequest as e:
@@ -1188,8 +1193,15 @@ async def main() -> None:
     except Exception as exc:
         logger.debug("Initial storage scan failed: %s", exc)
         
-    # Initialize Application
-    application = Application.builder().token(TOKEN).build()
+    # Initialize Application with extended timeouts for media uploads (up to 50MB)
+    request_cfg = HTTPXRequest(
+        connection_pool_size=8,
+        connect_timeout=30.0,
+        read_timeout=60.0,
+        write_timeout=300.0,
+        pool_timeout=30.0,
+    )
+    application = Application.builder().token(TOKEN).request(request_cfg).build()
 
     # Add handlers
     application.add_handler(CommandHandler("admin", admin_command))
