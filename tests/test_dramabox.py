@@ -11,6 +11,7 @@ import downloader
 from downloader import (
     validate_url,
     extract_first_url,
+    extract_all_urls,
     get_dramabox_series_info,
     _resolve_dramabox_stream,
     _resolve_dramabox_episode_stream,
@@ -103,6 +104,22 @@ class TestDramaBoxExtraction:
         assert extract_first_url(f"Mira este drama: {raw_accented}!") == expected
         assert extract_first_url("Texto sin ninguna url") is None
         assert extract_first_url("") is None
+
+    def test_extract_all_urls(self):
+        url1 = "https://www.instagram.com/reel/DgNo3xUMf83/"
+        url2 = "https://www.instagram.com/reel/DgEX1nPgp0e/"
+        raw_text = f"Mira el reel 1: {url1} y luego el reel 2: {url2}! Genial!"
+        urls = extract_all_urls(raw_text)
+        assert urls == [url1, url2]
+
+        # Deduplication
+        dup_text = f"{url1} {url2} y repite {url1}"
+        assert extract_all_urls(dup_text) == [url1, url2]
+
+        # Empty / no urls
+        assert extract_all_urls("Hola sin links") == []
+        assert extract_all_urls("") == []
+        assert extract_all_urls(None) == []
 
     def test_path_regex(self):
         m1 = DRAMABOX_PATH_RE.match("/es/movie/41000120981/el-dolor-despu%C3%A9s-del-adi%C3%B3s-doblado")

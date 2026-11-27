@@ -27,6 +27,7 @@ from downloader import (
     download_video,
     download_series,
     extract_first_url,
+    extract_all_urls,
     get_dramatip_series_info,
     get_dramabox_series_info,
     ensure_directories,
@@ -511,9 +512,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     text = (update.message.text or "").strip() if update.message else ""
-    url = extract_first_url(text)
-    if url:
-        await handle_url(update, context, extracted_url=url)
+    urls = extract_all_urls(text)
+    if len(urls) == 1:
+        await handle_url(update, context, extracted_url=urls[0])
+        return
+    elif len(urls) > 1:
+        await handle_batch_urls(update, context, urls=urls)
         return
 
     logger.info(
@@ -522,6 +526,60 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         text[:60],
     )
     await update.message.reply_text("Envíame un enlace de video válido o usa /start para ver el menú.")
+
+
+async def handle_batch_urls(update: Update, context: ContextTypes.DEFAULT_TYPE, urls: list[str]) -> None:
+    """Handle incoming batch of URLs and show batch action options."""
+    if not await is_user_authorized(update.effective_chat.id):
+        await handle_unauthorized_user(update)
+        return
+
+    MAX_BATCH_URLS = 15
+    if len(urls) > MAX_BATCH_URLS:
+        urls = urls[:MAX_BATCH_URLS]
+        extra_note = f"\n⚠️ <i>Limitado a los primeros {MAX_BATCH_URLS} videos por lote.</i>\n"
+    else:
+        extra_note = ""
+
+    record_request("batch_url", "authorized")
+    chat_id = update.effective_chat.id
+    username = update.effective_user.username if update.effective_user else None
+    logger.info("batch_urls_received chat_id=%s username=%s count=%d", chat_id, username, len(urls))
+
+    context.user_data['batch_urls'] = urls
+    context.user_data.pop('current_url', None)
+    context.user_data.pop('series_info', None)
+
+    keyboard = [
+        [
+            InlineKeyboardButton(f"📤 Descargar y enviar todos ({len(urls)})", callback_data="batch_send"),
+            InlineKeyboardButton(f"💾 Descargar y guardar todos ({len(urls)})", callback_data="batch_save"),
+        ],
+        [
+            InlineKeyboardButton(f"📤💾 Guardar y enviar todos ({len(urls)})", callback_data="batch_save_and_send"),
+        ],
+        [
+            InlineKeyboardButton("❌ Cancelar", callback_data="cancel"),
+        ],
+    ]
+
+    preview_lines = []
+    for idx, u in enumerate(urls[:5], 1):
+        parsed = urlparse(u)
+        short_path = parsed.path[:25] + "..." if len(parsed.path) > 25 else parsed.path
+        preview_lines.append(f" {idx}. <code>{html.escape(parsed.netloc + short_path)}</code>")
+    if len(urls) > 5:
+        preview_lines.append(f" ... y {len(urls) - 5} más.")
+
+    prompt_text = (
+        f"📦 <b>Se detectaron {len(urls)} enlaces de video:</b>\n\n"
+        + "\n".join(preview_lines) + "\n"
+        + extra_note + "\n"
+        + "¿Qué quieres hacer con este lote de videos?"
+    )
+
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await update.message.reply_text(prompt_text, reply_markup=reply_markup, parse_mode="HTML")
 
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, extracted_url: str | None = None) -> None:
@@ -703,6 +761,213 @@ def _format_progress(info: dict) -> str:
     return text
 
 
+async def _process_single_download(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    username: str | None,
+    url: str,
+    action: str,
+    status_message,
+    prefix: str = "",
+) -> tuple[bool, str]:
+    """Downloads, optionally transcodes and sends/saves a single video."""
+    platform = detect_platform(url)
+    t_download_start = time.time()
+    record_download_start(platform)
+
+    platform_folder = get_platform_folder(platform)
+    if action in ["save", "save_and_send"]:
+        series_slug = extract_series_slug(url, platform)
+        if series_slug:
+            safe_series_folder = re.sub(r"[^a-zA-Z0-9_-]", "_", series_slug)
+            output_dir = SAVED_VIDEOS_DIR / platform_folder / safe_series_folder / "Season 01"
+        else:
+            output_dir = SAVED_VIDEOS_DIR / platform_folder
+    else:
+        output_dir = DOWNLOAD_DIR
+
+    try:
+        await status_message.edit_text(f"{prefix}⬇️ Descargando video... 0%")
+    except Exception:
+        pass
+
+    last_progress = {"percent": -1}
+
+    async def progress_callback(info: dict) -> None:
+        if info.get("status") not in {"downloading", "finished"}:
+            return
+        total = info.get("total_bytes")
+        downloaded = info.get("downloaded_bytes") or 0
+        percent = int(downloaded * 100 / total) if total else 0
+        if info.get("status") == "finished":
+            percent = 100
+        if percent < 100 and percent - last_progress["percent"] < 5:
+            return
+        last_progress["percent"] = percent
+        try:
+            await status_message.edit_text(f"{prefix}{_format_progress(info)}")
+        except Exception:
+            pass
+
+    success, status_msg, video_path = await download_video(url, output_dir, progress_callback=progress_callback)
+    download_duration = time.time() - t_download_start
+
+    if not success or not video_path or not video_path.exists():
+        record_download_result(
+            platform=platform,
+            action=action,
+            success=False,
+            duration=download_duration,
+            error_msg=status_msg,
+        )
+        return False, status_msg
+
+    v_size_bytes = video_path.stat().st_size
+    record_download_result(
+        platform=platform,
+        action=action,
+        success=True,
+        duration=download_duration,
+        size_bytes=v_size_bytes,
+    )
+
+    if action == "send":
+        try:
+            await status_message.edit_text(f"{prefix}📤 Enviando video...")
+        except Exception:
+            pass
+
+        t_transcode_start = time.time()
+        record_transcode_start()
+        ok, transcode_msg, send_path = await transcode_to_telegram_mp4(video_path)
+        record_transcode_result(
+            success=ok,
+            duration=time.time() - t_transcode_start,
+            skipped=(transcode_msg == "transcode disabled"),
+        )
+        if not ok:
+            send_path = video_path
+
+        size_mb = _file_size_mb(send_path)
+        if size_mb > TELEGRAM_MAX_UPLOAD_MB:
+            record_telegram_upload("too_large", 0.0)
+            try:
+                if send_path != video_path:
+                    send_path.unlink()
+                video_path.unlink()
+            except Exception:
+                pass
+            return False, f"Excede límite de tamaño ({size_mb:.1f} MB > {TELEGRAM_MAX_UPLOAD_MB:.0f} MB)"
+
+        video_kwargs = await _telegram_video_kwargs(send_path)
+        t_upload_start = time.time()
+        try:
+            await context.bot.send_video(
+                chat_id=chat_id,
+                video=send_path,
+                caption="📹 Video descargado",
+                width=video_kwargs.get("width"),
+                height=video_kwargs.get("height"),
+                duration=video_kwargs.get("duration"),
+                write_timeout=300.0,
+                read_timeout=60.0,
+            )
+            record_telegram_upload("success", time.time() - t_upload_start)
+        except BadRequest as e:
+            if "Request Entity Too Large" in str(e):
+                record_telegram_upload("failed_413", time.time() - t_upload_start)
+            else:
+                record_telegram_upload("error", time.time() - t_upload_start)
+            return False, f"Telegram rechazó el envío ({e})"
+        except Exception as e:
+            record_telegram_upload("error", time.time() - t_upload_start)
+            return False, f"Error al enviar a Telegram ({e})"
+        finally:
+            try:
+                if send_path != video_path:
+                    send_path.unlink()
+            finally:
+                try:
+                    video_path.unlink()
+                except Exception:
+                    pass
+
+        logger.info("action_success chat_id=%s username=%s action=%s result=sent", chat_id, username, action)
+        return True, "Enviado exitosamente a Telegram"
+
+    elif action == "save":
+        rel_path = (
+            str(video_path.relative_to(SAVED_VIDEOS_DIR))
+            if SAVED_VIDEOS_DIR in video_path.parents
+            else video_path.name
+        )
+        update_storage_metrics(output_dir)
+        logger.info("action_success chat_id=%s username=%s action=%s result=saved file=%s", chat_id, username, action, rel_path)
+        return True, f"Guardado en {rel_path}"
+
+    else:  # save_and_send
+        try:
+            await status_message.edit_text(f"{prefix}📤 Enviando video...")
+        except Exception:
+            pass
+
+        t_transcode_start = time.time()
+        record_transcode_start()
+        ok, transcode_msg, send_path = await transcode_to_telegram_mp4(video_path)
+        record_transcode_result(
+            success=ok,
+            duration=time.time() - t_transcode_start,
+            skipped=(transcode_msg == "transcode disabled"),
+        )
+        if ok and send_path != video_path:
+            try:
+                video_path.unlink()
+            except Exception:
+                pass
+            video_path = send_path
+
+        rel_path = (
+            str(video_path.relative_to(SAVED_VIDEOS_DIR))
+            if SAVED_VIDEOS_DIR in video_path.parents
+            else video_path.name
+        )
+        update_storage_metrics(output_dir)
+
+        size_mb = _file_size_mb(video_path)
+        if size_mb > TELEGRAM_MAX_UPLOAD_MB:
+            record_telegram_upload("too_large", 0.0)
+            logger.info("action_success chat_id=%s username=%s action=%s result=saved_upload_skipped file=%s", chat_id, username, action, rel_path)
+            return True, f"Guardado en {rel_path} (envío omitido por tamaño >{TELEGRAM_MAX_UPLOAD_MB:.0f}MB)"
+
+        video_kwargs = await _telegram_video_kwargs(video_path)
+        t_upload_start = time.time()
+        try:
+            await context.bot.send_video(
+                chat_id=chat_id,
+                video=video_path,
+                caption=f"📹 <b>Video guardado:</b> <code>{html.escape(rel_path)}</code>",
+                parse_mode="HTML",
+                width=video_kwargs.get("width"),
+                height=video_kwargs.get("height"),
+                duration=video_kwargs.get("duration"),
+                write_timeout=300.0,
+                read_timeout=60.0,
+            )
+            record_telegram_upload("success", time.time() - t_upload_start)
+        except BadRequest as e:
+            if "Request Entity Too Large" in str(e):
+                record_telegram_upload("failed_413", time.time() - t_upload_start)
+            else:
+                record_telegram_upload("error", time.time() - t_upload_start)
+            return True, f"Guardado en {rel_path} (Telegram rechazó el envío: {e})"
+        except Exception as e:
+            record_telegram_upload("error", time.time() - t_upload_start)
+            return True, f"Guardado en {rel_path} (falló envío a Telegram: {e})"
+
+        logger.info("action_success chat_id=%s username=%s action=%s result=saved_and_sent file=%s", chat_id, username, action, video_path.name)
+        return True, f"Guardado en {rel_path} y enviado a Telegram"
+
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle button callbacks."""
     if not await is_user_authorized(update.callback_query.message.chat_id):
@@ -732,11 +997,81 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     
     if query.data == "cancel":
         context.user_data.pop('current_url', None)
+        context.user_data.pop('batch_urls', None)
         context.user_data.pop('series_info', None)
         try:
             await query.edit_message_text("❌ Operación cancelada. No se realizó ninguna descarga.")
         except Exception:
             pass
+        return
+
+    if query.data.startswith("batch_"):
+        batch_action = query.data.replace("batch_", "")
+        urls = context.user_data.get('batch_urls')
+        if not urls:
+            await query.edit_message_text("❌ No hay lote de videos activo. Envía los enlaces nuevamente.")
+            return
+
+        chat_id = query.message.chat_id
+        username = update.effective_user.username if update.effective_user else None
+        logger.info(
+            "batch_action_selected chat_id=%s username=%s action=%s count=%d",
+            chat_id,
+            username,
+            batch_action,
+            len(urls),
+        )
+
+        total = len(urls)
+        message = await query.edit_message_text(f"📦 Iniciando lote de {total} videos...")
+
+        successful = 0
+        failed = 0
+        results = []
+
+        for idx, u in enumerate(urls, 1):
+            prefix = f"[{idx}/{total}] "
+            try:
+                ok, res_msg = await _process_single_download(
+                    context=context,
+                    chat_id=chat_id,
+                    username=username,
+                    url=u,
+                    action=batch_action,
+                    status_message=message,
+                    prefix=prefix,
+                )
+                if ok:
+                    successful += 1
+                    results.append(f" ├ <b>Video {idx}:</b> ✅ {html.escape(res_msg)}")
+                else:
+                    failed += 1
+                    results.append(f" ├ <b>Video {idx}:</b> ❌ {html.escape(res_msg)}")
+            except Exception as exc:
+                failed += 1
+                results.append(f" ├ <b>Video {idx}:</b> ❌ Error: {html.escape(str(exc))}")
+
+        context.user_data.pop('batch_urls', None)
+
+        date_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        status_text = "COMPLETADO" if failed == 0 else ("PARCIAL" if successful > 0 else "FALLIDO")
+        if results:
+            results[-1] = results[-1].replace(" ├ ", " └ ")
+
+        tree_body = "\n".join(results)
+        summary_html = (
+            f"<b>🎬 Procesamiento de Lote — multimedia-downloader-bot</b>\n\n"
+            f"<b>📊 Estado:</b> <code>{status_text} ({successful}/{total})</code>\n"
+            f"<b>🕛 Fecha:</b> <code>{date_str}</code>\n\n"
+            f"<b>📦 Resumen de Videos:</b>\n"
+            f"<pre>\n{tree_body}\n</pre>"
+        )
+
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=summary_html, parse_mode="HTML")
+            await message.delete()
+        except Exception:
+            await message.edit_text(summary_html, parse_mode="HTML")
         return
 
     url = context.user_data.get('current_url')
@@ -868,273 +1203,27 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await message.edit_text(text, parse_mode="Markdown")
             return
 
-        # Choose directory based on action
-        platform_folder = get_platform_folder(platform)
-        if query.data in ["save", "save_and_send"]:
-            series_slug = extract_series_slug(url, platform)
-            if series_slug:
-                safe_series_folder = re.sub(r"[^a-zA-Z0-9_-]", "_", series_slug)
-                output_dir = SAVED_VIDEOS_DIR / platform_folder / safe_series_folder / "Season 01"
-            else:
-                output_dir = SAVED_VIDEOS_DIR / platform_folder
-        else:
-            output_dir = DOWNLOAD_DIR
-        
-        await message.edit_text("⬇️ Descargando video... 0%")
-        last_progress = {"percent": -1}
+        ok, res_msg = await _process_single_download(
+            context=context,
+            chat_id=chat_id,
+            username=username,
+            url=url,
+            action=action,
+            status_message=message,
+        )
+        if not ok:
+            download_recorded = True
+            raise Exception(res_msg)
 
-        async def progress_callback(info: dict) -> None:
-            if info.get("status") not in {"downloading", "finished"}:
-                return
-            total = info.get("total_bytes")
-            downloaded = info.get("downloaded_bytes") or 0
-            percent = int(downloaded * 100 / total) if total else 0
-            if info.get("status") == "finished":
-                percent = 100
-            # Avoid Telegram rate limits: update every 5% plus completion.
-            if percent < 100 and percent - last_progress["percent"] < 5:
-                return
-            last_progress["percent"] = percent
+        if action == "send":
             try:
-                await message.edit_text(_format_progress(info))
+                await message.delete()
             except Exception:
                 pass
-
-        success, status_msg, video_path = await download_video(url, output_dir, progress_callback=progress_callback)
-        download_duration = time.time() - t_download_start
-        
-        if not success:
-            record_download_result(
-                platform=platform,
-                action=action,
-                success=False,
-                duration=download_duration,
-                error_msg=status_msg,
-            )
-            download_recorded = True
-            raise Exception(status_msg)
-        
-        v_size_bytes = video_path.stat().st_size if (video_path and video_path.exists()) else 0
-        record_download_result(
-            platform=platform,
-            action=action,
-            success=True,
-            duration=download_duration,
-            size_bytes=v_size_bytes,
-        )
-        download_recorded = True
-
-        if query.data == "send":
-            # Solo enviar
-            await message.edit_text("📤 Enviando video...")
-            # Make it Telegram-friendly (avoid still-frame+audio issues)
-            t_transcode_start = time.time()
-            record_transcode_start()
-            ok, transcode_msg, send_path = await transcode_to_telegram_mp4(video_path)
-            record_transcode_result(
-                success=ok,
-                duration=time.time() - t_transcode_start,
-                skipped=(transcode_msg == "transcode disabled"),
-            )
-            if not ok:
-                send_path = video_path
-
-            size_mb = _file_size_mb(send_path)
-            if size_mb > TELEGRAM_MAX_UPLOAD_MB:
-                record_telegram_upload("too_large", 0.0)
-                # Clean up (send-only should not keep large files)
-                try:
-                    if send_path != video_path:
-                        send_path.unlink()
-                    video_path.unlink()
-                except Exception:
-                    pass
-                logger.warning(
-                    "action_failed chat_id=%s username=%s action=%s error=file_too_large size_mb=%.2f limit_mb=%.2f",
-                    chat_id,
-                    username,
-                    action,
-                    size_mb,
-                    TELEGRAM_MAX_UPLOAD_MB,
-                )
-                date_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                err_text = (
-                    "<b>🎬 Descarga Multimedia — multimedia-downloader-bot</b>\n\n"
-                    "<b>⚠️ Estado general:</b> LÍMITE DE TAMAÑO EXCEDIDO\n"
-                    f"<b>🕛 Fecha:</b> <code>{date_str}</code>\n\n"
-                    "<b>📊 Detalle del Video:</b>\n"
-                    "📹 <b>Archivo</b>\n"
-                    f" ├ <b>Tamaño:</b> <code>{size_mb:.2f} MB</code>\n"
-                    f" ├ <b>Límite bot:</b> <code>≈{TELEGRAM_MAX_UPLOAD_MB:.0f} MB</code>\n"
-                    " └ <b>Acción sugerida:</b> Usa 'Descargar y guardar' para conservarlo en el servidor"
-                )
-                await message.edit_text(err_text, parse_mode="HTML")
-                return
-
-            video_kwargs = await _telegram_video_kwargs(send_path)
-            t_upload_start = time.time()
-            try:
-                await context.bot.send_video(
-                    chat_id=chat_id,
-                    video=send_path,
-                    caption=f"📹 Video descargado",
-                    width=video_kwargs.get("width"),
-                    height=video_kwargs.get("height"),
-                    duration=video_kwargs.get("duration"),
-                    write_timeout=300.0,
-                    read_timeout=60.0,
-                )
-                record_telegram_upload("success", time.time() - t_upload_start)
-            except BadRequest as e:
-                if "Request Entity Too Large" in str(e):
-                    record_telegram_upload("failed_413", time.time() - t_upload_start)
-                    # Clean up
-                    try:
-                        if send_path != video_path:
-                            send_path.unlink()
-                        video_path.unlink()
-                    except Exception:
-                        pass
-                    logger.warning(
-                        "action_failed chat_id=%s username=%s action=%s error=telegram_413 size_mb=%.2f",
-                        chat_id,
-                        username,
-                        action,
-                        size_mb,
-                    )
-                    await message.edit_text(
-                        "⚠️ Telegram rechazó el envío por tamaño (413).\n"
-                        "Usa la opción 'Descargar y guardar' para conservarlo en el servidor."
-                    )
-                    return
-                record_telegram_upload("error", time.time() - t_upload_start)
-                raise
-            # Clean up
-            try:
-                if send_path != video_path:
-                    send_path.unlink()
-            finally:
-                video_path.unlink()
-            await message.delete()
-            logger.info(
-                "action_success chat_id=%s username=%s action=%s result=sent",
-                chat_id,
-                username,
-                action,
-            )
-        elif query.data == "save":
-            # Solo guardar
-            rel_path = (
-                str(video_path.relative_to(SAVED_VIDEOS_DIR))
-                if SAVED_VIDEOS_DIR in video_path.parents
-                else video_path.name
-            )
-            await message.edit_text(
-                f"✅ Video guardado exitosamente en:\n"
-                f"`{rel_path}`"
-            )
-            logger.info(
-                "action_success chat_id=%s username=%s action=%s result=saved file=%s",
-                chat_id,
-                username,
-                action,
-                rel_path,
-            )
+        elif action == "save":
+            await message.edit_text(f"✅ Video guardado exitosamente:\n`{res_msg}`")
         else:  # save_and_send
-            # Guardar y enviar
-            await message.edit_text("📤 Enviando video...")
-            t_transcode_start = time.time()
-            record_transcode_start()
-            ok, transcode_msg, send_path = await transcode_to_telegram_mp4(video_path)
-            record_transcode_result(
-                success=ok,
-                duration=time.time() - t_transcode_start,
-                skipped=(transcode_msg == "transcode disabled"),
-            )
-            if ok and send_path != video_path:
-                # Replace saved file with Telegram-friendly one to avoid keeping two copies
-                try:
-                    video_path.unlink()
-                except Exception:
-                    pass
-                video_path = send_path
-
-            rel_path = (
-                str(video_path.relative_to(SAVED_VIDEOS_DIR))
-                if SAVED_VIDEOS_DIR in video_path.parents
-                else video_path.name
-            )
-            size_mb = _file_size_mb(video_path)
-            if size_mb > TELEGRAM_MAX_UPLOAD_MB:
-                record_telegram_upload("too_large", 0.0)
-                # Keep file (it's in SAVED_VIDEOS_DIR)
-                logger.warning(
-                    "action_failed chat_id=%s username=%s action=%s error=file_too_large size_mb=%.2f limit_mb=%.2f file=%s",
-                    chat_id,
-                    username,
-                    action,
-                    size_mb,
-                    TELEGRAM_MAX_UPLOAD_MB,
-                    rel_path,
-                )
-                date_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                save_text = (
-                    "<b>🎬 Descarga Multimedia — multimedia-downloader-bot</b>\n\n"
-                    "<b>⚠️ Estado general:</b> GUARDADO (ENVÍO OMITIDO)\n"
-                    f"<b>🕛 Fecha:</b> <code>{date_str}</code>\n\n"
-                    "<b>📊 Detalle del Archivo:</b>\n"
-                    "📁 <b>Almacenamiento Local</b>\n"
-                    f" ├ <b>Ruta:</b> <code>{html.escape(rel_path)}</code>\n"
-                    f" ├ <b>Tamaño:</b> <code>{size_mb:.2f} MB</code>\n"
-                    f" └ <b>Aviso:</b> Excede límite de reenvío en Telegram (≈{TELEGRAM_MAX_UPLOAD_MB:.0f} MB)"
-                )
-                await message.edit_text(save_text, parse_mode="HTML")
-                return
-
-            video_kwargs = await _telegram_video_kwargs(video_path)
-            t_upload_start = time.time()
-            try:
-                await context.bot.send_video(
-                    chat_id=chat_id,
-                    video=video_path,
-                    caption=f"📹 <b>Video guardado:</b> <code>{html.escape(rel_path)}</code>",
-                    parse_mode="HTML",
-                    width=video_kwargs.get("width"),
-                    height=video_kwargs.get("height"),
-                    duration=video_kwargs.get("duration"),
-                    write_timeout=300.0,
-                    read_timeout=60.0,
-                )
-                record_telegram_upload("success", time.time() - t_upload_start)
-            except BadRequest as e:
-                if "Request Entity Too Large" in str(e):
-                    record_telegram_upload("failed_413", time.time() - t_upload_start)
-                    logger.warning(
-                        "action_failed chat_id=%s username=%s action=%s error=telegram_413 size_mb=%.2f file=%s",
-                        chat_id,
-                        username,
-                        action,
-                        size_mb,
-                        video_path.name,
-                    )
-                    await message.edit_text(
-                        f"✅ Video guardado como:\n`{video_path.name}`\n\n"
-                        "⚠️ Telegram rechazó el envío por tamaño (413)."
-                    )
-                    return
-                record_telegram_upload("error", time.time() - t_upload_start)
-                raise
-            await message.edit_text(
-                f"✅ Video guardado y enviado exitosamente como:\n"
-                f"`{video_path.name}`"
-            )
-            logger.info(
-                "action_success chat_id=%s username=%s action=%s result=saved_and_sent file=%s",
-                chat_id,
-                username,
-                action,
-                video_path.name,
-            )
+            await message.edit_text(f"✅ Video procesado exitosamente:\n`{res_msg}`")
             
     except Exception as e:
         if not download_recorded:

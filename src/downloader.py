@@ -176,6 +176,22 @@ def extract_first_url(text: str | None) -> str | None:
     return None
 
 
+def extract_all_urls(text: str | None) -> list[str]:
+    """Extracts all unique HTTP/HTTPS URLs from a string in order of appearance."""
+    if not text:
+        return []
+    matches = re.findall(r"https?://[^\s<>\"'`]+", text, re.IGNORECASE)
+    seen = set()
+    urls = []
+    for m in matches:
+        raw = m.rstrip(".,;!?:)]}\"'")
+        clean = safe_quote_url(raw)
+        if clean and clean not in seen:
+            seen.add(clean)
+            urls.append(clean)
+    return urls
+
+
 def validate_url(url: str) -> bool:
     """Validate URL to ensure it's from a trusted domain."""
     trusted_base_domains = {
