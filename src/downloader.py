@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import http.cookiejar
 import json
 import logging
 import os
@@ -10,7 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Awaitable, Callable, Tuple
 from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -839,8 +840,8 @@ def _build_yt_dlp_command(url: str, outtmpl: str, headers: dict[str, str]) -> li
 def _format_download_error(stderr_text: str) -> str:
     compact = " ".join(stderr_text.split())[-1500:]
 
-    if 'There is no video in this post' in stderr_text:
-        return 'La publicación de Instagram no contiene video; parece ser una foto o carrusel sin video.'
+    if 'There is no video in this post' in stderr_text or ('[Instagram]' in stderr_text and 'No video formats found' in stderr_text):
+        return 'La publicación de Instagram no contiene video ni audio descargable; parece ser una foto sin música.'
 
     if 'Requested content is not available, rate-limit reached or login required' in stderr_text:
         message = 'Instagram pidió autenticación o bloqueó temporalmente la extracción anónima.'
@@ -1084,6 +1085,243 @@ def _run_ytdlp_download(url: str, outtmpl: str, headers: dict[str, str], progres
         ydl.download([url])
 
 
+INSTAGRAM_SHORTCODE_RE = re.compile(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)", re.IGNORECASE)
+INSTAGRAM_MOBILE_UA = (
+    "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; "
+    "xiaomi/Redmi; 2201116SG; veux; qcom; en_US; 458229237)"
+)
+
+
+def _extract_instagram_shortcode(url: str) -> str | None:
+    """Extracts the Instagram post/reel shortcode from a URL."""
+    m = INSTAGRAM_SHORTCODE_RE.search(urlparse(url).path or "")
+    return m.group(1) if m else None
+
+
+def _instagram_shortcode_to_media_id(shortcode: str) -> int:
+    """Converts an Instagram base64 shortcode into its numeric media_id."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    media_id = 0
+    for ch in shortcode:
+        media_id = media_id * 64 + alphabet.index(ch)
+    return media_id
+
+
+def _extract_instagram_photo_audio_assets(item: dict) -> dict | None:
+    """Extracts highest-res image URL and audio stream metadata from an Instagram API item."""
+    if not isinstance(item, dict):
+        return None
+
+    # 1. Image URL (single photo or first photo of a carousel)
+    image_url = None
+    candidates = (item.get("image_versions2") or {}).get("candidates") or []
+    if not candidates and item.get("carousel_media"):
+        for media in item["carousel_media"]:
+            cands = (media.get("image_versions2") or {}).get("candidates") or []
+            if cands:
+                candidates = cands
+                break
+    if candidates:
+        best_img = max(
+            candidates,
+            key=lambda c: (c.get("width") or 0) * (c.get("height") or 0),
+        )
+        image_url = best_img.get("url")
+
+    if not image_url:
+        return None
+
+    # 2. Audio URL + start offset + duration
+    audio_url = None
+    start_ms = 0
+    duration_ms = 0
+
+    music_metadata = item.get("music_metadata") or {}
+    clips_metadata = item.get("clips_metadata") or {}
+
+    music_info = music_metadata.get("music_info") or clips_metadata.get("music_info") or {}
+    if music_info:
+        asset = music_info.get("music_asset_info") or {}
+        consumption = music_info.get("music_consumption_info") or {}
+        audio_url = (
+            asset.get("progressive_download_url")
+            or asset.get("fast_start_progressive_download_url")
+            or asset.get("web_30s_preview_download_url")
+        )
+        start_ms = consumption.get("audio_asset_start_time_in_ms") or 0
+        duration_ms = consumption.get("overlap_duration_in_ms") or asset.get("duration_in_ms") or 0
+
+    if not audio_url:
+        orig_sound = (
+            music_metadata.get("original_sound_info")
+            or clips_metadata.get("original_sound_info")
+            or {}
+        )
+        if orig_sound:
+            audio_url = orig_sound.get("progressive_download_url")
+            duration_ms = orig_sound.get("duration_in_ms") or 0
+
+    if not audio_url:
+        return None
+
+    username = (item.get("user") or {}).get("username") or "instagram"
+    safe_user = re.sub(r"[^A-Za-z0-9_.-]+", "_", username).strip("_") or "instagram"
+
+    start_sec = max(0.0, float(start_ms) / 1000.0)
+    duration_sec = float(duration_ms) / 1000.0 if duration_ms and duration_ms > 0 else 0.0
+
+    return {
+        "image_url": image_url,
+        "audio_url": audio_url,
+        "start_sec": start_sec,
+        "duration_sec": duration_sec,
+        "username": safe_user,
+    }
+
+
+def _fetch_instagram_media_info(shortcode: str) -> dict | None:
+    """Queries Instagram's mobile media info API using configured cookies."""
+    media_id = _instagram_shortcode_to_media_id(shortcode)
+    api_url = f"https://i.instagram.com/api/v1/media/{media_id}/info/"
+
+    handlers = []
+    if YTDLP_COOKIES_FILE and Path(YTDLP_COOKIES_FILE).is_file():
+        cj = http.cookiejar.MozillaCookieJar(YTDLP_COOKIES_FILE)
+        cj.load(ignore_discard=True, ignore_expires=True)
+        handlers.append(HTTPCookieProcessor(cj))
+
+    opener = build_opener(*handlers)
+    req = Request(
+        api_url,
+        headers={
+            "User-Agent": INSTAGRAM_MOBILE_UA,
+            "X-IG-App-ID": "936619743392459",
+            "Accept": "*/*",
+        },
+    )
+    with opener.open(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    items = payload.get("items") or []
+    return items[0] if items else None
+
+
+def _download_binary_file(url: str, dest: Path) -> None:
+    req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
+    with urlopen(req, timeout=30) as resp, open(dest, "wb") as fh:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            fh.write(chunk)
+
+
+async def _download_instagram_photo_with_audio(
+    url: str,
+    output_dir: Path,
+    progress_callback: ProgressCallback | None = None,
+) -> Path | None:
+    """Detects an Instagram photo post with background audio and renders an MP4 video with ffmpeg."""
+    shortcode = _extract_instagram_shortcode(url)
+    if not shortcode:
+        return None
+
+    try:
+        item = await asyncio.to_thread(_fetch_instagram_media_info, shortcode)
+    except Exception as exc:
+        logger.warning("Failed to fetch Instagram media info for %s: %s", shortcode, exc)
+        return None
+
+    assets = _extract_instagram_photo_audio_assets(item) if item else None
+    if not assets:
+        return None
+
+    out_path = output_dir.expanduser().resolve() / f"Photo_by_{assets['username']}-{shortcode}.mp4"
+
+    with tempfile.TemporaryDirectory(prefix="ig_photo_audio_") as tmpdir:
+        tmp = Path(tmpdir)
+        img_path = tmp / "photo.jpg"
+        audio_path = tmp / "audio.m4a"
+
+        await asyncio.to_thread(_download_binary_file, assets["image_url"], img_path)
+        await asyncio.to_thread(_download_binary_file, assets["audio_url"], audio_path)
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-framerate",
+            "2",
+            "-i",
+            str(img_path),
+            "-ss",
+            f"{assets['start_sec']:.3f}",
+            "-i",
+            str(audio_path),
+        ]
+        if assets["duration_sec"] > 0:
+            cmd.extend(["-t", f"{assets['duration_sec']:.3f}"])
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-tune",
+                "stillimage",
+                "-preset",
+                str(FFMPEG_PRESET),
+                "-crf",
+                str(FFMPEG_CRF),
+                "-vf",
+                "scale='min(1080,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1",
+                "-r",
+                "10",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-shortest",
+                str(out_path),
+            ]
+        )
+
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            err_msg = stderr.decode(errors="ignore").strip()[-600:]
+            logger.error("ffmpeg failed rendering Instagram photo+audio %s: %s", shortcode, err_msg)
+            return None
+
+    if progress_callback:
+        try:
+            size = out_path.stat().st_size
+            await progress_callback(
+                {
+                    "status": "finished",
+                    "downloaded_bytes": size,
+                    "total_bytes": size,
+                }
+            )
+        except Exception:
+            pass
+
+    logger.info(
+        "Rendered Instagram photo+audio %s -> %s (%.2f MB)",
+        shortcode,
+        out_path.name,
+        out_path.stat().st_size / (1024 * 1024),
+    )
+    return out_path
+
+
 async def download_video(url: str, output_dir: Path, progress_callback: ProgressCallback | None = None) -> Tuple[bool, str, Path]:
     """
     Download video from supported platforms using yt-dlp.
@@ -1155,7 +1393,27 @@ async def download_video(url: str, output_dir: Path, progress_callback: Progress
         return True, "Descarga exitosa", latest_file
 
     except DownloadError as e:
-        return False, _format_download_error(str(e)), Path()
+        err_str = str(e)
+        host = (urlparse(url).netloc or "").lower()
+        if (
+            ("instagram.com" in host or "instagr.am" in host)
+            and (
+                "No video formats found" in err_str
+                or "There is no video in this post" in err_str
+            )
+        ):
+            logger.info("Instagram post has no video formats; checking for photo with audio...")
+            try:
+                fallback_path = await _download_instagram_photo_with_audio(
+                    url,
+                    output_dir,
+                    progress_callback=progress_callback,
+                )
+                if fallback_path and fallback_path.exists():
+                    return True, "Foto con audio convertida a video exitosamente", fallback_path
+            except Exception as fallback_exc:
+                logger.warning("Instagram photo+audio fallback failed: %s", fallback_exc)
+        return False, _format_download_error(err_str), Path()
     except Exception as e:
         logger.error(f"Error downloading video: {e}")
         return False, f"Error: {str(e)}", Path()
