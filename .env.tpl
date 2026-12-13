@@ -34,3 +34,10 @@ SAVED_VIDEOS_DIR=/data/saved_videos
 # Observabilidad & Telemetría Prometheus
 METRICS_PORT=9099
 
+# API HTTP autenticada para agentes y automatización
+API_ENABLED=1
+API_HOST=0.0.0.0
+API_PORT=op://HomeLab/MultimediaBot/API_PORT
+MEDIABOT_API_KEY=op://HomeLab/MultimediaBot/API_KEY
+MEDIABOT_API_KEY_HEADER=X-API-Key
+

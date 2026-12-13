@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from typing import Awaitable, Callable, Tuple
@@ -58,6 +59,10 @@ DRAMATIP_PATH_RE = re.compile(
 )
 DRAMABOX_PATH_RE = re.compile(
     r"^/(?:([a-z]{2}(?:-[a-zA-Z]{2})?)/)?(?:movie/(\d+)(?:/([^/?#]+))?|ep/(\d+)(?:_([^/?#]+))?/(\d+)_Episode-(\d+))/?$",
+    re.IGNORECASE,
+)
+SUIKORA_PATH_RE = re.compile(
+    r"^/(?:([a-z]{2}(?:-[a-zA-Z]{2})?)/)?drama/([^/?#]+)(?:/(\d+))?/?$",
     re.IGNORECASE,
 )
 MIN_VALID_EPISODE_BYTES = 500_000
@@ -207,6 +212,7 @@ def validate_url(url: str) -> bool:
         'flixgaze.com',
         'dramatip.net',
         'dramaboxdb.com',
+        'suikora.com',
     }
     trusted_exact_hosts = {
         'youtu.be',
@@ -363,12 +369,15 @@ def get_dramatip_series_info(url: str) -> dict | None:
 
     title_match = re.search(r'<h1[^>]*>([^<]+)</h1>', html)
     title = title_match.group(1).strip() if title_match else slug.replace("-", " ").title()
+    poster_match = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', html, re.I)
+    poster_url = poster_match.group(1).strip() if poster_match else ""
 
     return {
         "book_id": book_id,
         "slug": slug,
         "lang": lang,
         "title": title,
+        "poster_url": poster_url,
         "episodes": episodes,
         "total_episodes": len(episodes),
         "series_url": series_url,
@@ -439,6 +448,7 @@ def get_platform_folder(platform: str) -> str:
         "tiktok": "tiktok",
         "dramatip": "dramatip",
         "dramabox": "dramabox",
+        "suikora": "suikora",
         "instagram": "instagram",
         "dailymotion": "dailymotion",
         "reddit": "reddit",
@@ -447,6 +457,40 @@ def get_platform_folder(platform: str) -> str:
         "flixgaze": "flixgaze",
     }
     return mapping.get((platform or "").lower(), (platform or "other").lower())
+
+
+def notify_jellyfin_library_refresh() -> bool:
+    """Trigger a Jellyfin library refresh if JELLYFIN_URL and JELLYFIN_API_KEY are configured."""
+    base_url = (os.getenv("JELLYFIN_URL") or "").strip().rstrip("/")
+    api_key = (os.getenv("JELLYFIN_API_KEY") or "").strip()
+    if not base_url or not api_key:
+        return False
+
+    library_ids_raw = (os.getenv("JELLYFIN_LIBRARY_IDS") or os.getenv("JELLYFIN_LIBRARY_ID") or "").strip()
+    library_ids = [lid.strip() for lid in library_ids_raw.split(",") if lid.strip()]
+    endpoints = (
+        [
+            f"{base_url}/Items/{lid}/Refresh?Recursive=true&ImageRefreshMode=Default&MetadataRefreshMode=Default&ReplaceAllImages=false&ReplaceAllMetadata=false"
+            for lid in library_ids
+        ]
+        if library_ids
+        else [f"{base_url}/Library/Refresh"]
+    )
+
+    headers = {
+        "Authorization": f'MediaBrowser Client="MediaBot", Device="mediabot", DeviceId="mediabot", Version="1.0.0", Token="{api_key}"',
+    }
+    ok_any = False
+    for endpoint in endpoints:
+        try:
+            req = Request(endpoint, data=b"", headers=headers, method="POST")
+            with urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    ok_any = True
+                    logger.info("jellyfin_refresh_triggered endpoint=%s status=%s", endpoint, resp.status)
+        except Exception as e:
+            logger.warning("jellyfin_refresh_failed endpoint=%s error=%s", endpoint, e)
+    return ok_any
 
 
 def extract_series_slug(url: str, platform: str) -> str | None:
@@ -468,6 +512,11 @@ def extract_series_slug(url: str, platform: str) -> str | None:
                 raw_slug = m_slug or ep_slug or m_book_id or ep_book_id
                 if raw_slug:
                     return _normalize_slug(raw_slug)
+        elif platform == "suikora":
+            match = SUIKORA_PATH_RE.match(path)
+            if match:
+                _, slug, _ = match.groups()
+                return _normalize_slug(slug)
     except Exception:
         pass
     return None
@@ -508,6 +557,11 @@ def get_dramabox_series_info(url: str) -> dict | None:
         return None
 
     book_name = book_info.get("bookName") or slug.replace("-", " ").title()
+    poster_url = (book_info.get("cover") or book_info.get("bookCover") or "").strip()
+    if not poster_url:
+        pm = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', html, re.I)
+        if pm:
+            poster_url = pm.group(1).strip()
     chapters: dict[int, dict] = {}
     episodes: list[int] = []
     unlocked_count = 0
@@ -533,6 +587,7 @@ def get_dramabox_series_info(url: str) -> dict | None:
         "raw_slug": raw_slug,
         "lang": lang,
         "title": book_name,
+        "poster_url": poster_url,
         "episodes": sorted(episodes),
         "total_episodes": len(episodes),
         "unlocked_count": unlocked_count,
@@ -616,6 +671,279 @@ def _resolve_dramabox_stream(url: str) -> tuple[str, dict[str, str], str]:
     )
 
 
+def _fetch_suikora_page_with_cookies(
+    page_url: str,
+    referer: str,
+    timeout: int = 20,
+) -> tuple[str, str]:
+    cj = http.cookiejar.CookieJar()
+    opener = build_opener(HTTPCookieProcessor(cj))
+    req = Request(
+        page_url,
+        headers={
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Referer": referer,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        html = resp.read().decode("utf-8", errors="replace")
+    cookie_header = "; ".join(f"{c.name}={c.value}" for c in cj)
+    return html, cookie_header
+
+
+def get_suikora_series_info(url: str) -> dict | None:
+    """Extracts series metadata, dramaId, cookies, and episode server hashes from a Suikora URL."""
+    parsed = urlparse(url)
+    match = SUIKORA_PATH_RE.match(parsed.path)
+    if not match:
+        return None
+
+    lang_match, raw_slug, ep_match = match.groups()
+    lang = lang_match or "es"
+    netloc = (parsed.netloc or "suikora.com").lower()
+    ep_to_fetch = int(ep_match) if ep_match else 1
+    episode_page_url = f"https://{netloc}/{lang}/drama/{raw_slug}/{ep_to_fetch}"
+
+    try:
+        html, cookie_header = _fetch_suikora_page_with_cookies(
+            episode_page_url,
+            referer=f"https://{netloc}/{lang}/drama/{raw_slug}",
+        )
+    except Exception as e:
+        logger.warning(f"Error obteniendo página de serie Suikora: {e}")
+        return None
+
+    unescaped = html.replace('\\"', '"')
+    marker = '"episodesWithServers":'
+    idx = unescaped.find(marker)
+    if idx == -1:
+        return None
+
+    try:
+        decoder = json.JSONDecoder()
+        episodes_raw, _ = decoder.raw_decode(unescaped[idx + len(marker):])
+    except Exception as e:
+        logger.warning(f"Error parseando episodesWithServers de Suikora: {e}")
+        return None
+
+    if not isinstance(episodes_raw, list) or not episodes_raw:
+        return None
+
+    chapters: dict[int, dict] = {}
+    for ep_item in episodes_raw:
+        if not isinstance(ep_item, dict):
+            continue
+        ep_num = ep_item.get("number")
+        servers = ep_item.get("servers") or []
+        if not isinstance(ep_num, int) or not isinstance(servers, list) or not servers:
+            continue
+        chosen = next(
+            (s for s in servers if isinstance(s, dict) and (s.get("type") or "").lower() == "hls" and (s.get("hash") or s.get("url"))),
+            None,
+        ) or next(
+            (s for s in servers if isinstance(s, dict) and (s.get("hash") or s.get("url"))),
+            None,
+        )
+        if chosen:
+            chapters[ep_num] = {
+                "hash": chosen.get("hash") or "",
+                "url": chosen.get("url") or "",
+                "type": (chosen.get("type") or "").lower(),
+                "subtitle_url": chosen.get("subtitleUrl") or "",
+            }
+
+    if not chapters:
+        return None
+
+    drama_id_match = re.search(r'"dramaId"\s*:\s*(\d+)', unescaped)
+    drama_id = drama_id_match.group(1) if drama_id_match else raw_slug
+
+    title_match = re.search(r'<meta\s+property="og:image:alt"\s+content="([^"]+)"', html, re.I)
+    if not title_match:
+        title_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html, re.I)
+    if title_match:
+        title = re.sub(
+            r'\s*(?:cap\s+\d+\s*-\s*drama.*|-\s*full\s+cap.*)?\|\s*Suikora\s*$',
+            '',
+            title_match.group(1),
+            flags=re.I,
+        ).strip()
+    else:
+        title = raw_slug.replace("-", " ").title()
+
+    poster_match = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', html, re.I)
+    poster_url = poster_match.group(1).strip() if poster_match else ""
+    safe_slug = _normalize_slug(raw_slug)
+    episodes = sorted(chapters.keys())
+
+    return {
+        "platform": "suikora",
+        "book_id": str(drama_id),
+        "slug": safe_slug,
+        "raw_slug": raw_slug,
+        "lang": lang,
+        "title": title,
+        "poster_url": poster_url,
+        "episodes": episodes,
+        "total_episodes": len(episodes),
+        "chapters": chapters,
+        "series_url": f"https://{netloc}/{lang}/drama/{raw_slug}",
+        "current_episode": int(ep_match) if ep_match else None,
+        "netloc": netloc,
+        "cookie_header": cookie_header,
+    }
+
+
+def _resolve_suikora_episode_stream(
+    netloc: str,
+    slug: str,
+    raw_slug: str,
+    lang: str,
+    episode: int,
+    chapters: dict[int, dict] | None = None,
+    cookie_header: str = "",
+) -> tuple[str, dict[str, str], str]:
+    chapters = chapters or {}
+    ch = chapters.get(episode)
+    if not ch:
+        info = get_suikora_series_info(f"https://{netloc}/{lang}/drama/{raw_slug}/{episode}")
+        if info:
+            ch = info.get("chapters", {}).get(episode)
+            if not cookie_header:
+                cookie_header = info.get("cookie_header", "")
+
+    if not ch:
+        raise ValueError(f"No se encontró el capítulo {episode} en Suikora.")
+
+    stream_url = (ch.get("url") or "").strip()
+    source_hash = (ch.get("hash") or "").strip()
+    referer = f"https://{netloc}/{lang}/drama/{raw_slug}/{episode}"
+
+    if not stream_url and source_hash:
+        api_url = f"https://{netloc}/api/source/{quote(source_hash, safe='')}"
+        for attempt in range(2):
+            headers_req = {
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Referer": referer,
+                "Accept": "application/json",
+            }
+            if cookie_header:
+                headers_req["Cookie"] = cookie_header
+            try:
+                req = Request(api_url, headers=headers_req)
+                with urlopen(req, timeout=20) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                stream_url = (payload.get("url") or "").strip()
+                if stream_url:
+                    break
+            except Exception as e:
+                if attempt == 0:
+                    try:
+                        _, cookie_header = _fetch_suikora_page_with_cookies(
+                            referer,
+                            referer=f"https://{netloc}/{lang}/drama/{raw_slug}",
+                        )
+                    except Exception:
+                        pass
+                else:
+                    logger.warning(f"Error consultando /api/source de Suikora para ep {episode}: {e}")
+
+    if not stream_url:
+        raise ValueError(f"No se pudo obtener el enlace de reproducción para el capítulo {episode} en Suikora.")
+
+    if stream_url.startswith("/"):
+        stream_url = f"https://{netloc}{stream_url}"
+
+    safe_slug = _normalize_slug(slug)
+    custom_title = f"{safe_slug} - S01E{episode:02d}"
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+    }
+    return stream_url, headers, custom_title
+
+
+def _resolve_suikora_stream(url: str) -> tuple[str, dict[str, str], str]:
+    parsed = urlparse(url)
+    match = SUIKORA_PATH_RE.match(parsed.path)
+    if not match:
+        raise ValueError(
+            "URL de Suikora no válida. Formato esperado: https://suikora.com/es/drama/<slug> o .../<num>"
+        )
+
+    lang_match, raw_slug, ep_match = match.groups()
+    lang = lang_match or "es"
+    episode = int(ep_match) if ep_match else 1
+    netloc = (parsed.netloc or "suikora.com").lower()
+
+    info = get_suikora_series_info(url)
+    if not info:
+        raise ValueError("No se pudo obtener la información de la serie en Suikora.")
+
+    return _resolve_suikora_episode_stream(
+        netloc=netloc,
+        slug=info["slug"],
+        raw_slug=raw_slug,
+        lang=lang,
+        episode=episode,
+        chapters=info.get("chapters", {}),
+        cookie_header=info.get("cookie_header", ""),
+    )
+
+
+def _ensure_series_poster(
+    series_base_dir: Path,
+    poster_url: str | None = None,
+    fallback_video: Path | None = None,
+) -> Path | None:
+    """Save poster.jpg in series_base_dir for Jellyfin/Swiftfin thumbnails."""
+    poster_path = series_base_dir / "poster.jpg"
+    if poster_path.exists() and poster_path.stat().st_size > 1024:
+        return poster_path
+
+    if poster_url:
+        try:
+            req = Request(poster_url, headers={"User-Agent": DEFAULT_USER_AGENT})
+            with urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+            if raw and len(raw) > 1024:
+                if raw[:2] == b"\xff\xd8":
+                    poster_path.write_bytes(raw)
+                    return poster_path
+                with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tmp:
+                    tmp.write(raw)
+                    tmp_path = Path(tmp.name)
+                try:
+                    proc = subprocess.run(
+                        ["ffmpeg", "-y", "-i", str(tmp_path), "-q:v", "2", str(poster_path)],
+                        capture_output=True,
+                        timeout=20,
+                    )
+                    if proc.returncode == 0 and poster_path.exists() and poster_path.stat().st_size > 1024:
+                        return poster_path
+                finally:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.warning(f"No se pudo descargar poster de serie ({poster_url}): {e}")
+
+    if fallback_video and fallback_video.exists():
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-ss", "00:00:05", "-i", str(fallback_video), "-vframes", "1", "-q:v", "2", str(poster_path)],
+                capture_output=True,
+                timeout=20,
+            )
+            if proc.returncode == 0 and poster_path.exists() and poster_path.stat().st_size > 1024:
+                return poster_path
+        except Exception as e:
+            logger.warning(f"No se pudo extraer miniatura de {fallback_video.name}: {e}")
+
+    return None
+
+
 async def download_series(
     series_info: dict,
     output_dir: Path,
@@ -627,7 +955,12 @@ async def download_series(
     Returns: (successful_count: int, total_count: int, downloaded_paths: list[Path])
     """
     platform = series_info.get("platform", "dramatip")
-    netloc = series_info.get("netloc", "dramatip.net" if platform == "dramatip" else "dramaboxdb.com")
+    default_netlocs = {
+        "dramatip": "dramatip.net",
+        "dramabox": "dramaboxdb.com",
+        "suikora": "suikora.com",
+    }
+    netloc = series_info.get("netloc", default_netlocs.get(platform, "dramatip.net"))
     book_id = series_info.get("book_id")
     slug = series_info.get("slug", "series")
     raw_slug = series_info.get("raw_slug", slug)
@@ -641,6 +974,10 @@ async def download_series(
     series_dir = series_base_dir / "Season 01"
     if not ensure_directories(series_dir):
         raise ValueError(f"Error: No se puede acceder al directorio {series_dir}")
+
+    poster_url = (series_info.get("poster_url") or "").strip()
+    if poster_url:
+        await asyncio.to_thread(_ensure_series_poster, series_base_dir, poster_url, None)
 
     safe_dir = str(series_dir)
     successful_count = 0
@@ -716,6 +1053,16 @@ async def download_series(
                     episode=ep,
                     chapters=chapters,
                 )
+            elif platform == "suikora":
+                stream_url, headers, custom_title = _resolve_suikora_episode_stream(
+                    netloc=netloc,
+                    slug=safe_slug,
+                    raw_slug=raw_slug,
+                    lang=lang,
+                    episode=ep,
+                    chapters=chapters,
+                    cookie_header=series_info.get("cookie_header", ""),
+                )
             else:
                 stream_url, headers, custom_title = _resolve_dramatip_episode_stream(
                     netloc=netloc,
@@ -790,6 +1137,9 @@ async def download_series(
                 except Exception:
                     pass
 
+    if downloaded_paths:
+        await asyncio.to_thread(_ensure_series_poster, series_base_dir, poster_url, downloaded_paths[0])
+
     return successful_count, total, downloaded_paths
 
 
@@ -802,6 +1152,8 @@ def _prepare_download_target(url: str) -> tuple[str, dict[str, str], str | None]
         return _resolve_dramatip_stream(url)
     if host == "dramaboxdb.com" or host.endswith(".dramaboxdb.com"):
         return _resolve_dramabox_stream(url)
+    if host == "suikora.com" or host.endswith(".suikora.com"):
+        return _resolve_suikora_stream(url)
     return url, {}, None
 
 
@@ -1033,12 +1385,13 @@ def _download_goodshort_hls(url: str, outtmpl: str, headers: dict[str, str], pro
     return True
 
 
-def _run_ytdlp_download(url: str, outtmpl: str, headers: dict[str, str], progress_hook) -> None:
-    if _download_goodshort_hls(url, outtmpl, headers, progress_hook):
-        return
-
-    ydl_opts = {
-        "outtmpl": outtmpl,
+def _build_ytdlp_options(
+    url: str,
+    outtmpl: str | None = None,
+    headers: dict[str, str] | None = None,
+    progress_hook=None,
+) -> dict:
+    ydl_opts: dict = {
         "restrictfilenames": True,
         "format": YTDLP_FORMAT,
         "merge_output_format": "mp4",
@@ -1050,6 +1403,8 @@ def _run_ytdlp_download(url: str, outtmpl: str, headers: dict[str, str], progres
         "quiet": True,
         "no_warnings": True,
     }
+    if outtmpl:
+        ydl_opts["outtmpl"] = outtmpl
     if YTDLP_COOKIES_FILE:
         ydl_opts["cookiefile"] = YTDLP_COOKIES_FILE
     elif YTDLP_COOKIES_FROM_BROWSER:
@@ -1081,8 +1436,24 @@ def _run_ytdlp_download(url: str, outtmpl: str, headers: dict[str, str], progres
     if extractor_args:
         ydl_opts["extractor_args"] = extractor_args
 
+    return ydl_opts
+
+
+def _run_ytdlp_download(url: str, outtmpl: str, headers: dict[str, str], progress_hook) -> dict | None:
+    if _download_goodshort_hls(url, outtmpl, headers, progress_hook):
+        return None
+
+    ydl_opts = _build_ytdlp_options(url, outtmpl=outtmpl, headers=headers, progress_hook=progress_hook)
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+        info = ydl.extract_info(url, download=True)
+        return info if isinstance(info, dict) else None
+
+
+def _run_ytdlp_extract_info(url: str, headers: dict[str, str]) -> dict:
+    ydl_opts = _build_ytdlp_options(url, outtmpl=None, headers=headers, progress_hook=None)
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        return info if isinstance(info, dict) else {}
 
 
 INSTAGRAM_SHORTCODE_RE = re.compile(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)", re.IGNORECASE)
@@ -1322,16 +1693,82 @@ async def _download_instagram_photo_with_audio(
     return out_path
 
 
-async def download_video(url: str, output_dir: Path, progress_callback: ProgressCallback | None = None) -> Tuple[bool, str, Path]:
+def _summarize_media_info(
+    raw_info: dict | None,
+    url: str,
+    file_path: Path | None = None,
+    probed: dict | None = None,
+) -> dict:
+    """Build a compact, JSON-serializable metadata summary from yt-dlp info and ffprobe."""
+    info = raw_info if isinstance(raw_info, dict) else {}
+    probed_meta = probed if isinstance(probed, dict) else {}
+    fallback_stem = file_path.stem if file_path else "video"
+    title = info.get("title") or (info.get("description") or "").splitlines()[0:1]
+    if isinstance(title, list):
+        title = title[0] if title else fallback_stem
+    title = str(title or fallback_stem).strip()
+
+    author = (
+        info.get("uploader")
+        or info.get("uploader_id")
+        or info.get("channel")
+        or info.get("creator")
+        or ""
+    )
+    description = str(info.get("description") or "")
+    if len(description) > 4000:
+        description = description[:4000]
+
+    duration = info.get("duration")
+    if duration is None:
+        duration = probed_meta.get("duration")
+
+    return {
+        "id": str(info.get("id") or fallback_stem),
+        "title": title,
+        "author": str(author),
+        "duration": float(duration) if duration is not None else None,
+        "width": info.get("width") or probed_meta.get("width"),
+        "height": info.get("height") or probed_meta.get("height"),
+        "description": description,
+        "webpage_url": str(info.get("webpage_url") or url),
+        "extractor": str(info.get("extractor_key") or info.get("extractor") or ""),
+    }
+
+
+async def extract_video_metadata(url: str) -> Tuple[bool, str, dict]:
+    """Extract media metadata using the bot's download engine without saving the video."""
+    if not validate_url(url):
+        return False, "URL no válida o dominio no soportado", {}
+
+    try:
+        effective_url, headers, custom_title = _prepare_download_target(url)
+        raw_info = await asyncio.to_thread(_run_ytdlp_extract_info, effective_url, headers)
+        summary = _summarize_media_info(raw_info, url)
+        if custom_title and not raw_info.get("title"):
+            summary["title"] = custom_title
+        return True, "Metadatos extraídos", summary
+    except DownloadError as e:
+        return False, _format_download_error(str(e)), {}
+    except Exception as e:
+        logger.error(f"Error extracting video metadata: {e}")
+        return False, f"Error: {str(e)}", {}
+
+
+async def download_video_with_metadata(
+    url: str,
+    output_dir: Path,
+    progress_callback: ProgressCallback | None = None,
+) -> Tuple[bool, str, Path, dict]:
     """
-    Download video from supported platforms using yt-dlp.
-    Returns: (success: bool, message: str, file_path: Path)
+    Download video from supported platforms using the bot's engine and return metadata.
+    Returns: (success: bool, message: str, file_path: Path, metadata: dict)
     """
     if not validate_url(url):
-        return False, "URL no válida o dominio no soportado", Path()
+        return False, "URL no válida o dominio no soportado", Path(), {}
 
     if not ensure_directories(output_dir):
-        return False, f"Error: No se puede acceder al directorio {output_dir}", Path()
+        return False, f"Error: No se puede acceder al directorio {output_dir}", Path(), {}
 
     try:
         safe_dir = str(output_dir.expanduser().resolve())
@@ -1359,10 +1796,11 @@ async def download_video(url: str, output_dir: Path, progress_callback: Progress
             asyncio.run_coroutine_threadsafe(progress_callback(clean), loop)
 
         last_download_error: DownloadError | None = None
+        raw_info: dict | None = None
         max_attempts = max(1, YTDLP_TIKTOK_RETRIES if "tiktok.com" in (urlparse(effective_url).netloc or "").lower() else 3)
         for attempt in range(1, max_attempts + 1):
             try:
-                await asyncio.to_thread(_run_ytdlp_download, effective_url, outtmpl, headers, hook)
+                raw_info = await asyncio.to_thread(_run_ytdlp_download, effective_url, outtmpl, headers, hook)
                 last_download_error = None
                 break
             except DownloadError as e:
@@ -1386,11 +1824,15 @@ async def download_video(url: str, output_dir: Path, progress_callback: Progress
 
         candidate_files = [p for p in output_dir.iterdir() if p.is_file() and p.suffix.lower() in allowed_extensions]
         if not candidate_files:
-            return False, "No se encontró el archivo de video descargado", Path()
+            return False, "No se encontró el archivo de video descargado", Path(), {}
 
         new_files = [p for p in candidate_files if p not in before_files]
         latest_file = max(new_files, key=lambda x: x.stat().st_mtime) if new_files else max(candidate_files, key=lambda x: x.stat().st_mtime)
-        return True, "Descarga exitosa", latest_file
+        probed = await probe_video_metadata(latest_file)
+        metadata = _summarize_media_info(raw_info, url, file_path=latest_file, probed=probed)
+        if custom_title and not (raw_info or {}).get("title"):
+            metadata["title"] = custom_title
+        return True, "Descarga exitosa", latest_file, metadata
 
     except DownloadError as e:
         err_str = str(e)
@@ -1410,10 +1852,31 @@ async def download_video(url: str, output_dir: Path, progress_callback: Progress
                     progress_callback=progress_callback,
                 )
                 if fallback_path and fallback_path.exists():
-                    return True, "Foto con audio convertida a video exitosamente", fallback_path
+                    probed = await probe_video_metadata(fallback_path)
+                    shortcode = _extract_instagram_shortcode(url) or fallback_path.stem
+                    metadata = _summarize_media_info(
+                        {"id": shortcode, "title": fallback_path.stem, "webpage_url": url, "extractor": "InstagramPhotoAudio"},
+                        url,
+                        file_path=fallback_path,
+                        probed=probed,
+                    )
+                    return True, "Foto con audio convertida a video exitosamente", fallback_path, metadata
             except Exception as fallback_exc:
                 logger.warning("Instagram photo+audio fallback failed: %s", fallback_exc)
-        return False, _format_download_error(err_str), Path()
+        return False, _format_download_error(err_str), Path(), {}
     except Exception as e:
         logger.error(f"Error downloading video: {e}")
-        return False, f"Error: {str(e)}", Path()
+        return False, f"Error: {str(e)}", Path(), {}
+
+
+async def download_video(url: str, output_dir: Path, progress_callback: ProgressCallback | None = None) -> Tuple[bool, str, Path]:
+    """
+    Download video from supported platforms using yt-dlp.
+    Returns: (success: bool, message: str, file_path: Path)
+    """
+    ok, msg, file_path, _ = await download_video_with_metadata(
+        url=url,
+        output_dir=output_dir,
+        progress_callback=progress_callback,
+    )
+    return ok, msg, file_path

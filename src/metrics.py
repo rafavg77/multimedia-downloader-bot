@@ -131,6 +131,20 @@ ERRORS_TOTAL = Counter(
     ["category", "platform"],  # category: unsupported_url, auth_or_ratelimit, not_found, size_limit, transcode_error, timeout, network_error, general_error
 )
 
+# --- HTTP Download API ---
+API_REQUESTS_TOTAL = Counter(
+    "mediabot_api_requests_total",
+    "Total de peticiones recibidas en la API HTTP de descargas",
+    ["endpoint", "status"],  # status: success, failed, unauthorized, bad_request, unavailable
+)
+
+API_REQUEST_DURATION_SECONDS = Histogram(
+    "mediabot_api_request_duration_seconds",
+    "Duración de las peticiones HTTP de la API en segundos",
+    ["endpoint"],
+    buckets=[0.05, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0],
+)
+
 # --- Latest Execution State (KPI Cards in Grafana) ---
 LAST_DOWNLOAD_TIMESTAMP_SECONDS = Gauge(
     "mediabot_last_download_timestamp_seconds",
@@ -190,6 +204,7 @@ KNOWN_PLATFORMS = (
     "x_twitter",
     "dramatip",
     "dramabox",
+    "suikora",
     "dailymotion",
     "reddit",
     "flixgaze",
@@ -229,6 +244,8 @@ def detect_platform(url: str) -> str:
             return "dramabox"
         elif "dramatip" in host:
             return "dramatip"
+        elif "suikora" in host:
+            return "suikora"
         elif "flixgaze" in host:
             return "flixgaze"
         return "other"
@@ -272,6 +289,18 @@ def record_unauthorized_attempt(command: str) -> None:
         REQUESTS_TOTAL.labels(type="unauthorized_event", status="unauthorized").inc()
     except Exception as e:
         logger.debug(f"Failed to record unauthorized metric: {e}")
+
+
+def record_api_request(endpoint: str, status: str, duration: Optional[float] = None) -> None:
+    """Record an HTTP API request outcome and optional latency."""
+    try:
+        ep = (endpoint or "unknown").strip()[:64]
+        st = (status or "unknown").strip()[:32]
+        API_REQUESTS_TOTAL.labels(endpoint=ep, status=st).inc()
+        if duration is not None:
+            API_REQUEST_DURATION_SECONDS.labels(endpoint=ep).observe(max(0.001, duration))
+    except Exception as e:
+        logger.debug(f"Failed to record API request metric: {e}")
 
 
 def record_download_start(platform: str) -> None:
@@ -404,7 +433,10 @@ def init_metrics_registry() -> None:
         for p in KNOWN_PLATFORMS:
             DOWNLOADS_TOTAL.labels(platform=p, status="success", action="save")
             DOWNLOADS_TOTAL.labels(platform=p, status="success", action="send")
+            DOWNLOADS_TOTAL.labels(platform=p, status="success", action="api")
+            DOWNLOADS_TOTAL.labels(platform=p, status="success", action="api_save")
             DOWNLOADS_TOTAL.labels(platform=p, status="failed", action="save")
+            DOWNLOADS_TOTAL.labels(platform=p, status="failed", action="api")
             DOWNLOAD_BYTES_TOTAL.labels(platform=p)
             SERIES_DOWNLOADS_TOTAL.labels(platform=p, status="success")
             SERIES_EPISODES_TOTAL.labels(platform=p, status="success")
@@ -415,8 +447,12 @@ def init_metrics_registry() -> None:
         for st in ("success", "failed_413", "failed_size_limit", "error"):
             TELEGRAM_UPLOADS_TOTAL.labels(status=st)
 
-        for req in ("url", "command_start", "command_help", "command_admin", "callback"):
+        for req in ("url", "command_start", "command_help", "command_admin", "callback", "api_download"):
             REQUESTS_TOTAL.labels(type=req, status="authorized")
+
+        for ep in ("/api/v1/download", "/api/v1/metadata"):
+            for st in ("success", "failed", "unauthorized", "bad_request"):
+                API_REQUESTS_TOTAL.labels(endpoint=ep, status=st)
     except Exception as e:
         logger.debug(f"Failed to pre-initialize metrics registry: {e}")
 

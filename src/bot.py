@@ -30,11 +30,13 @@ from downloader import (
     extract_all_urls,
     get_dramatip_series_info,
     get_dramabox_series_info,
+    get_suikora_series_info,
     ensure_directories,
     probe_video_metadata,
     transcode_to_telegram_mp4,
     get_platform_folder,
     extract_series_slug,
+    notify_jellyfin_library_refresh,
 )
 from metrics import (
     start_metrics_server, update_uptime, detect_platform,
@@ -43,6 +45,13 @@ from metrics import (
     record_series_result, update_storage_metrics, record_transcode_start,
     record_transcode_result, record_telegram_upload, set_authorized_users_count,
 )
+try:
+    from api_server import start_api_server, stop_api_server
+except ImportError:
+    async def start_api_server(*args, **kwargs):
+        return None
+    async def stop_api_server(*args, **kwargs):
+        return None
 
 # Load environment variables
 load_dotenv()
@@ -64,20 +73,26 @@ def _sanitize_url_for_log(raw_url: str) -> str:
     except Exception:
         return raw_url
 
-class _RedactBotTokenFilter(logging.Filter):
-    def __init__(self, token: str | None):
+class _RedactSecretsFilter(logging.Filter):
+    def __init__(self, secrets: dict[str, str]):
         super().__init__()
-        self._token = token or ""
+        self._secrets = {k: v for k, v in secrets.items() if v}
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not self._token:
+        if not self._secrets:
             return True
         try:
             message = record.getMessage()
         except Exception:
             return True
-        if self._token in message:
-            record.msg = message.replace(self._token, "<BOT_TOKEN>")
+        redacted = message
+        changed = False
+        for placeholder, secret_val in self._secrets.items():
+            if secret_val in redacted:
+                redacted = redacted.replace(secret_val, placeholder)
+                changed = True
+        if changed:
+            record.msg = redacted
             record.args = ()
         return True
 
@@ -117,7 +132,10 @@ def _setup_logging() -> None:
         lib_logger.setLevel(logging.WARNING)
         lib_logger.propagate = True
 
-    redact_filter = _RedactBotTokenFilter(TOKEN)
+    redact_filter = _RedactSecretsFilter({
+        "<BOT_TOKEN>": TOKEN,
+        "<MEDIABOT_API_KEY>": os.getenv("MEDIABOT_API_KEY", "").strip(),
+    })
     suppress_filter = _SuppressNoisyLibsFilter()
     for handler in logging.getLogger().handlers:
         handler.addFilter(suppress_filter)
@@ -284,7 +302,7 @@ if not ensure_directories(DOWNLOAD_DIR, SAVED_VIDEOS_DIR):
         f"SAVED_VIDEOS_DIR={SAVED_VIDEOS_DIR}"
     )
 
-for p_sub in ["youtube", "facebook", "tiktok", "dramatip", "dramabox", "instagram", "dailymotion", "twitter"]:
+for p_sub in ["youtube", "facebook", "tiktok", "dramatip", "dramabox", "suikora", "instagram", "dailymotion", "twitter"]:
     try:
         (SAVED_VIDEOS_DIR / p_sub).mkdir(parents=True, exist_ok=True)
     except Exception as exc:
@@ -619,6 +637,11 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, extract
             series_info = await asyncio.to_thread(get_dramabox_series_info, url)
         except Exception as e:
             logger.warning(f"Error detectando serie de DramaBox: {e}")
+    elif platform == "suikora":
+        try:
+            series_info = await asyncio.to_thread(get_suikora_series_info, url)
+        except Exception as e:
+            logger.warning(f"Error detectando serie de Suikora: {e}")
 
     keyboard = [
         [
@@ -902,6 +925,7 @@ async def _process_single_download(
             else video_path.name
         )
         update_storage_metrics(output_dir)
+        await asyncio.to_thread(notify_jellyfin_library_refresh)
         logger.info("action_success chat_id=%s username=%s action=%s result=saved file=%s", chat_id, username, action, rel_path)
         return True, f"Guardado en {rel_path}"
 
@@ -932,6 +956,7 @@ async def _process_single_download(
             else video_path.name
         )
         update_storage_metrics(output_dir)
+        await asyncio.to_thread(notify_jellyfin_library_refresh)
 
         size_mb = _file_size_mb(video_path)
         if size_mb > TELEGRAM_MAX_UPLOAD_MB:
@@ -1105,6 +1130,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     series_info = await asyncio.to_thread(get_dramatip_series_info, url)
                 elif platform == "dramabox":
                     series_info = await asyncio.to_thread(get_dramabox_series_info, url)
+                elif platform == "suikora":
+                    series_info = await asyncio.to_thread(get_suikora_series_info, url)
 
             if not series_info:
                 await message.edit_text("❌ No se pudo obtener la información de los episodios de la serie.")
@@ -1193,6 +1220,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             download_recorded = True
             update_storage_metrics(output_dir)
+            if successful > 0:
+                await asyncio.to_thread(notify_jellyfin_library_refresh)
 
             text = (
                 f"✅ *¡Descarga de serie completada!*\n\n"
@@ -1246,9 +1275,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             "Por favor, verifica que el enlace sea válido."
         )
 
-async def shutdown(application: Application) -> None:
-    """Shutdown the bot gracefully."""
+async def shutdown(application: Application, api_runner=None) -> None:
+    """Shutdown the bot and HTTP API gracefully."""
     logger.info("Shutting down...")
+    try:
+        await stop_api_server(api_runner)
+    except Exception as e:
+        logger.error(f"Error stopping HTTP API: {e}")
     try:
         if application.running:
             await application.updater.stop()
@@ -1282,6 +1315,16 @@ async def main() -> None:
     except Exception as exc:
         logger.debug("Initial storage scan failed: %s", exc)
         
+    # Start authenticated HTTP download API (reuses bot's download engine & metrics)
+    api_runner = None
+    try:
+        api_runner = await start_api_server(
+            download_dir=DOWNLOAD_DIR,
+            saved_videos_dir=SAVED_VIDEOS_DIR,
+        )
+    except Exception as exc:
+        logger.error("Failed to start HTTP download API: %s", exc)
+
     # Initialize Application with extended timeouts for media uploads (up to 50MB)
     request_cfg = HTTPXRequest(
         connection_pool_size=8,
@@ -1345,11 +1388,11 @@ async def main() -> None:
             # Remove signal handlers and shutdown
             for sig in (signal.SIGINT, signal.SIGTERM):
                 asyncio.get_running_loop().remove_signal_handler(sig)
-            await shutdown(application)
+            await shutdown(application, api_runner=api_runner)
             
     except Exception as e:
         logger.error(f"Error running bot: {e}")
-        await shutdown(application)
+        await shutdown(application, api_runner=api_runner)
 
 if __name__ == "__main__":
     try:
