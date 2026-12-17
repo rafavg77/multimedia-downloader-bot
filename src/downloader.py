@@ -1551,8 +1551,30 @@ def _extract_instagram_photo_audio_assets(item: dict) -> dict | None:
 
 
 def _fetch_instagram_media_info(shortcode: str) -> dict | None:
-    """Queries Instagram's mobile media info API using configured cookies."""
+    """Queries Instagram's media info API using yt-dlp's authenticated InstagramIE (with curl_cffi), falling back to urllib."""
     media_id = _instagram_shortcode_to_media_id(shortcode)
+
+    # Primary path: reuse yt-dlp's initialized InstagramIE (handles curl_cffi TLS impersonation & web API headers)
+    try:
+        opts: dict = {"quiet": True, "no_warnings": True}
+        if YTDLP_COOKIES_FILE and Path(YTDLP_COOKIES_FILE).is_file():
+            opts["cookiefile"] = str(YTDLP_COOKIES_FILE)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ie = ydl.get_info_extractor("Instagram")
+            ie.initialize()
+            data = ie._download_json(
+                f"{ie._API_BASE_URL}/media/{media_id}/info/",
+                shortcode,
+                impersonate=getattr(ie, "_can_impersonate", False) and getattr(ie, "_is_web_app", False),
+                headers=ie._api_headers,
+                fatal=False,
+            )
+            items = (data or {}).get("items") or []
+            if items:
+                return items[0]
+    except Exception as e:
+        logger.warning("InstagramIE media info fallback failed for %s: %s", shortcode, e)
+
     api_url = f"https://i.instagram.com/api/v1/media/{media_id}/info/"
 
     handlers = []
