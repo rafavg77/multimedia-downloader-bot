@@ -1170,15 +1170,23 @@ def _build_yt_dlp_command(url: str, outtmpl: str, headers: dict[str, str]) -> li
         '--no-progress',
     ]
 
-    if YTDLP_COOKIES_FILE:
-        cmd.extend(['--cookies', YTDLP_COOKIES_FILE])
-    elif YTDLP_COOKIES_FROM_BROWSER:
-        cmd.extend(['--cookies-from-browser', YTDLP_COOKIES_FROM_BROWSER])
+    host = (urlparse(url).netloc or "").lower()
+    skip_cookies = (
+        host == "dailymotion.com"
+        or host.endswith(".dailymotion.com")
+        or host == "dai.ly"
+        or host.endswith(".dai.ly")
+    )
+
+    if not skip_cookies:
+        if YTDLP_COOKIES_FILE:
+            cmd.extend(['--cookies', YTDLP_COOKIES_FILE])
+        elif YTDLP_COOKIES_FROM_BROWSER:
+            cmd.extend(['--cookies-from-browser', YTDLP_COOKIES_FROM_BROWSER])
 
     if YTDLP_DOWNLOAD_SECTIONS:
         cmd.extend(['--download-sections', YTDLP_DOWNLOAD_SECTIONS])
 
-    host = (urlparse(url).netloc or "").lower()
     if YTDLP_YOUTUBE_PLAYER_CLIENT and (host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")):
         cmd.extend(['--extractor-args', f'youtube:player_client={YTDLP_YOUTUBE_PLAYER_CLIENT}'])
 
@@ -1403,18 +1411,25 @@ def _build_ytdlp_options(
         "quiet": True,
         "no_warnings": True,
     }
+    parsed_host = (urlparse(url).netloc or "").lower()
+    skip_cookies = (
+        parsed_host == "dailymotion.com"
+        or parsed_host.endswith(".dailymotion.com")
+        or parsed_host == "dai.ly"
+        or parsed_host.endswith(".dai.ly")
+    )
     if outtmpl:
         ydl_opts["outtmpl"] = outtmpl
-    if YTDLP_COOKIES_FILE:
-        ydl_opts["cookiefile"] = YTDLP_COOKIES_FILE
-    elif YTDLP_COOKIES_FROM_BROWSER:
-        ydl_opts["cookiesfrombrowser"] = tuple(YTDLP_COOKIES_FROM_BROWSER.split(":"))
+    if not skip_cookies:
+        if YTDLP_COOKIES_FILE:
+            ydl_opts["cookiefile"] = YTDLP_COOKIES_FILE
+        elif YTDLP_COOKIES_FROM_BROWSER:
+            ydl_opts["cookiesfrombrowser"] = tuple(YTDLP_COOKIES_FROM_BROWSER.split(":"))
     if YTDLP_DOWNLOAD_SECTIONS:
         ranges = _parse_download_sections(YTDLP_DOWNLOAD_SECTIONS)
         if ranges:
             ydl_opts["download_ranges"] = yt_dlp.utils.download_range_func(None, ranges)
 
-    parsed_host = (urlparse(url).netloc or "").lower()
     extractor_args: dict[str, dict[str, list[str]]] = {}
     if YTDLP_YOUTUBE_PLAYER_CLIENT and (
         parsed_host == "youtu.be"
