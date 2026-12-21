@@ -21,7 +21,8 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 from db_manager import (
     init_db, is_user_authorized, is_super_admin, add_authorized_user,
     remove_authorized_user, list_authorized_users, log_unauthorized_attempt,
-    get_unauthorized_events
+    get_unauthorized_events, log_download_history, get_download_history,
+    get_download_history_stats,
 )
 from downloader import (
     download_video,
@@ -171,6 +172,7 @@ ADMIN_ADD_STATE_ROLE = "role"
 BOT_COMMANDS = [
     BotCommand("start", "Abrir el menú principal"),
     BotCommand("help", "Ver ayuda y plataformas soportadas"),
+    BotCommand("history", "Ver historial de descargas"),
     BotCommand("admin", "Administrar usuarios autorizados"),
     BotCommand("events", "Ver últimos intentos no autorizados"),
 ]
@@ -1222,6 +1224,20 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             update_storage_metrics(output_dir)
             if successful > 0:
                 await asyncio.to_thread(notify_jellyfin_library_refresh)
+            try:
+                await log_download_history(
+                    chat_id=chat_id,
+                    username=username,
+                    url=url,
+                    platform=platform,
+                    action="save_all",
+                    status="success" if successful > 0 else "failed",
+                    result_file=f"{platform_folder}/{series_folder}/Season 01/ ({successful}/{total_count})",
+                    error_message=None if successful > 0 else f"0/{total_count} episodios descargados",
+                    duration_seconds=download_duration,
+                )
+            except Exception as hist_err:
+                logger.warning("download_history_write_failed error=%s", hist_err)
 
             text = (
                 f"✅ *¡Descarga de serie completada!*\n\n"
@@ -1243,6 +1259,20 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not ok:
             download_recorded = True
             raise Exception(res_msg)
+
+        try:
+            await log_download_history(
+                chat_id=chat_id,
+                username=username,
+                url=url,
+                platform=platform,
+                action=action,
+                status="success",
+                result_file=res_msg,
+                duration_seconds=time.time() - t_download_start,
+            )
+        except Exception as hist_err:
+            logger.warning("download_history_write_failed error=%s", hist_err)
 
         if action == "send":
             try:
@@ -1270,10 +1300,85 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             query.data,
             str(e),
         )
+        try:
+            await log_download_history(
+                chat_id=chat_id,
+                username=username,
+                url=url,
+                platform=platform,
+                action=action,
+                status="failed",
+                error_message=str(e),
+                duration_seconds=time.time() - t_download_start,
+            )
+        except Exception as hist_err:
+            logger.warning("download_history_write_failed error=%s", hist_err)
         await message.edit_text(
             "❌ Lo siento, ocurrió un error al procesar el video. "
             "Por favor, verifica que el enlace sea válido."
         )
+
+async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show recent download history in structured HTML tree format."""
+    chat_id = update.effective_chat.id
+    if not await is_user_authorized(chat_id):
+        await log_unauthorized_attempt(
+            chat_id,
+            update.effective_user.username if update.effective_user else None,
+            "/history",
+        )
+        await update.message.reply_text("🚫 No tienes permiso para usar este bot.")
+        return
+
+    admin = await is_super_admin(chat_id)
+    limit = 10
+    if context.args:
+        try:
+            limit = max(1, min(30, int(context.args[0])))
+        except ValueError:
+            limit = 10
+
+    filter_chat_id = None if admin else chat_id
+    stats = await get_download_history_stats(chat_id=filter_chat_id)
+    rows = await get_download_history(limit=limit, chat_id=filter_chat_id)
+
+    header = "<b>📜 Historial de Descargas — MediaBot</b>\n\n"
+    meta = (
+        f"<b>📊 Total:</b> <code>{stats['total']}</code> | "
+        f"<b>✅ Exitosas:</b> <code>{stats['success']}</code> | "
+        f"<b>❌ Fallidas:</b> <code>{stats['failed']}</code>\n"
+        f"<b>🔎 Mostrando:</b> <code>últimas {len(rows)}</code>\n\n"
+    )
+
+    if not rows:
+        await update.message.reply_text(
+            header + meta + "<pre>Sin registros en el historial todavía.</pre>",
+            parse_mode="HTML",
+        )
+        return
+
+    lines = ["Registro reciente:"]
+    for idx, r in enumerate(rows):
+        icon = "✅" if r.status == "success" else "❌"
+        ts = r.created_at.strftime("%Y-%m-%d %H:%M") if r.created_at else "-"
+        user_label = f"@{r.username}" if r.username else str(r.chat_id)
+        short_url = (r.url or "")[:65] + ("..." if len(r.url or "") > 65 else "")
+        lines.append(f"{icon} [{ts}] {r.platform} ({r.action}) — {user_label}")
+        if r.status == "success":
+            detail = (r.result_file or "OK")[:75]
+            lines.append(f" ├ URL: {short_url}")
+            lines.append(f" └ Resultado: {detail}")
+        else:
+            err = (r.error_message or "Error")[:75]
+            lines.append(f" ├ URL: {short_url}")
+            lines.append(f" └ Error: {err}")
+
+    tree_block = html.escape("\n".join(lines))
+    msg = f"{header}{meta}<pre>{tree_block}</pre>"
+    if len(msg) > 4090:
+        msg = msg[:4050] + "\n...</pre>"
+    await update.message.reply_text(msg, parse_mode="HTML")
+
 
 async def shutdown(application: Application, api_runner=None) -> None:
     """Shutdown the bot and HTTP API gracefully."""
@@ -1339,6 +1444,7 @@ async def main() -> None:
     application.add_handler(CommandHandler("admin", admin_command))
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("history", history_command))
     application.add_handler(CommandHandler("events", events_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     application.add_handler(CallbackQueryHandler(button_callback))

@@ -5,11 +5,22 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
 from dotenv import load_dotenv
-from sqlalchemy import delete, select
+from datetime import datetime
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import Base, AuthorizedUser, UnauthorizedEvent, UserCreate, Event, EventBase, sanitize_text, sanitize_command
+from models import (
+    Base,
+    AuthorizedUser,
+    UnauthorizedEvent,
+    DownloadHistory,
+    UserCreate,
+    Event,
+    EventBase,
+    sanitize_text,
+    sanitize_command,
+)
 
 logger = logging.getLogger(__name__)
 load_dotenv()
@@ -114,3 +125,63 @@ async def get_unauthorized_events(limit: int = 100) -> list[Event]:
     async with session_scope() as session:
         result = await session.execute(select(UnauthorizedEvent).order_by(UnauthorizedEvent.timestamp.desc()).limit(limit))
         return [Event.from_orm(event) for event in result.scalars().all()]
+
+
+async def log_download_history(
+    chat_id: int,
+    username: str | None,
+    url: str,
+    platform: str,
+    action: str,
+    status: str,
+    result_file: str | None = None,
+    error_message: str | None = None,
+    duration_seconds: float | None = None,
+    created_at: datetime | None = None,
+) -> int:
+    """Persist a download request record in download_history."""
+    row = DownloadHistory(
+        chat_id=chat_id,
+        username=sanitize_text(username) if username else None,
+        url=(url or "")[:2048],
+        platform=sanitize_text(platform or "other")[:64],
+        action=sanitize_text(action or "unknown")[:32],
+        status=sanitize_text(status or "unknown")[:32],
+        result_file=(result_file or "")[:1024] or None,
+        error_message=(error_message or "")[:2000] or None,
+        duration_seconds=round(float(duration_seconds), 2) if duration_seconds is not None else None,
+        created_at=created_at or datetime.utcnow(),
+    )
+    async with session_scope() as session:
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return int(row.id)
+
+
+async def get_download_history(
+    limit: int = 15,
+    chat_id: int | None = None,
+    status: str | None = None,
+) -> list[DownloadHistory]:
+    async with session_scope() as session:
+        stmt = select(DownloadHistory)
+        if chat_id is not None:
+            stmt = stmt.where(DownloadHistory.chat_id == chat_id)
+        if status:
+            stmt = stmt.where(DownloadHistory.status == status)
+        stmt = stmt.order_by(DownloadHistory.created_at.desc()).limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+
+async def get_download_history_stats(chat_id: int | None = None) -> dict[str, int]:
+    async with session_scope() as session:
+        base = select(DownloadHistory.status, func.count(DownloadHistory.id))
+        if chat_id is not None:
+            base = base.where(DownloadHistory.chat_id == chat_id)
+        rows = (await session.execute(base.group_by(DownloadHistory.status))).all()
+        counts = {str(st): int(cnt) for st, cnt in rows}
+        success = counts.get("success", 0)
+        failed = counts.get("failed", 0)
+        return {"total": sum(counts.values()), "success": success, "failed": failed}

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 from sqlalchemy.orm import declarative_base
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, Integer, String
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Float, Index, Integer, String, Text
 from pydantic import BaseModel
 import bleach
 
@@ -32,6 +32,29 @@ class UnauthorizedEvent(Base):
     __table_args__ = (
         Index("idx_unauthorized_events_chat_id", "chat_id"),
         Index("idx_unauthorized_events_timestamp", "timestamp"),
+    )
+
+
+class DownloadHistory(Base):
+    __tablename__ = "download_history"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    chat_id = Column(BigInteger, nullable=False)
+    username = Column(String, nullable=True)
+    url = Column(Text, nullable=False)
+    platform = Column(String, nullable=False, default="other")
+    action = Column(String, nullable=False)
+    status = Column(String, nullable=False)
+    result_file = Column(Text, nullable=True)
+    error_message = Column(Text, nullable=True)
+    duration_seconds = Column(Float, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        Index("idx_download_history_chat_id", "chat_id"),
+        Index("idx_download_history_platform", "platform"),
+        Index("idx_download_history_status", "status"),
+        Index("idx_download_history_created_at", "created_at"),
     )
 
 
