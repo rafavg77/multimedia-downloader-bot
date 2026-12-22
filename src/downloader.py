@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import struct
 import subprocess
 import tempfile
 import time
@@ -66,6 +67,72 @@ SUIKORA_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 MIN_VALID_EPISODE_BYTES = 500_000
+
+def _mp4_needs_faststart_remux(file_path: Path) -> bool:
+    """Return True if an MP4 is fragmented (fMP4) or has its moov atom after mdat."""
+    if not file_path.is_file() or file_path.suffix.lower() != ".mp4":
+        return False
+    boxes: list[str] = []
+    try:
+        with open(file_path, "rb") as fh:
+            pos = 0
+            for _ in range(12):
+                hdr = fh.read(8)
+                if len(hdr) < 8:
+                    break
+                size, box = struct.unpack(">I4s", hdr)
+                if size == 1:
+                    ext = fh.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = struct.unpack(">Q", ext)[0]
+                boxes.append(box.decode("latin1", errors="replace"))
+                if size == 0:
+                    break
+                pos += size
+                fh.seek(pos)
+    except Exception:
+        return False
+    if "moof" in boxes or "styp" in boxes:
+        return True
+    if "mdat" in boxes and ("moov" not in boxes or boxes.index("mdat") < boxes.index("moov")):
+        return True
+    return False
+
+
+def ensure_faststart_mp4(file_path: Path) -> bool:
+    """Losslessly remux fMP4 or non-faststart MP4 files so iOS/Swiftfin/Jellyfin play instantly."""
+    if not _mp4_needs_faststart_remux(file_path):
+        return False
+    orig_size = file_path.stat().st_size
+    tmp_path = file_path.with_name(f".{file_path.stem}.faststart.mp4")
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", str(file_path),
+                "-c", "copy",
+                "-movflags", "+faststart",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size >= orig_size * 0.85:
+            os.replace(tmp_path, file_path)
+            logger.info("faststart_remux_ok file=%s", file_path.name)
+            return True
+        logger.warning("faststart_remux_failed file=%s rc=%s err=%s", file_path.name, proc.returncode, (proc.stderr or "")[:200])
+    except Exception as e:
+        logger.warning("faststart_remux_error file=%s error=%s", file_path.name, e)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return False
+
 
 async def probe_video_metadata(input_path: Path) -> dict[str, int]:
     """Return width/height/duration metadata for Telegram uploads."""
@@ -1102,6 +1169,7 @@ async def download_series(
                     ep_path = max(candidates, key=lambda x: x.stat().st_mtime)
 
             if ep_path:
+                await asyncio.to_thread(ensure_faststart_mp4, ep_path)
                 successful_count += 1
                 downloaded_paths.append(ep_path)
                 ep_duration = time.time() - t_ep_start
@@ -1865,6 +1933,7 @@ async def download_video_with_metadata(
 
         new_files = [p for p in candidate_files if p not in before_files]
         latest_file = max(new_files, key=lambda x: x.stat().st_mtime) if new_files else max(candidate_files, key=lambda x: x.stat().st_mtime)
+        await asyncio.to_thread(ensure_faststart_mp4, latest_file)
         probed = await probe_video_metadata(latest_file)
         metadata = _summarize_media_info(raw_info, url, file_path=latest_file, probed=probed)
         if custom_title and not (raw_info or {}).get("title"):
