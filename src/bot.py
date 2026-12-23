@@ -32,6 +32,7 @@ from downloader import (
     get_dramatip_series_info,
     get_dramabox_series_info,
     get_suikora_series_info,
+    get_nekoanime_series_info,
     ensure_directories,
     probe_video_metadata,
     transcode_to_telegram_mp4,
@@ -304,7 +305,7 @@ if not ensure_directories(DOWNLOAD_DIR, SAVED_VIDEOS_DIR):
         f"SAVED_VIDEOS_DIR={SAVED_VIDEOS_DIR}"
     )
 
-for p_sub in ["youtube", "facebook", "tiktok", "dramatip", "dramabox", "suikora", "instagram", "dailymotion", "twitter"]:
+for p_sub in ["youtube", "facebook", "tiktok", "dramatip", "dramabox", "suikora", "nekoanime", "instagram", "dailymotion", "twitter"]:
     try:
         (SAVED_VIDEOS_DIR / p_sub).mkdir(parents=True, exist_ok=True)
     except Exception as exc:
@@ -644,6 +645,11 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, extract
             series_info = await asyncio.to_thread(get_suikora_series_info, url)
         except Exception as e:
             logger.warning(f"Error detectando serie de Suikora: {e}")
+    elif platform == "nekoanime":
+        try:
+            series_info = await asyncio.to_thread(get_nekoanime_series_info, url)
+        except Exception as e:
+            logger.warning(f"Error detectando serie de NekoAnime: {e}")
 
     keyboard = [
         [
@@ -1134,6 +1140,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     series_info = await asyncio.to_thread(get_dramabox_series_info, url)
                 elif platform == "suikora":
                     series_info = await asyncio.to_thread(get_suikora_series_info, url)
+                elif platform == "nekoanime":
+                    series_info = await asyncio.to_thread(get_nekoanime_series_info, url)
 
             if not series_info:
                 await message.edit_text("❌ No se pudo obtener la información de los episodios de la serie.")

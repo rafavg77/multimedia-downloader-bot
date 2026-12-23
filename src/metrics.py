@@ -205,6 +205,7 @@ KNOWN_PLATFORMS = (
     "dramatip",
     "dramabox",
     "suikora",
+    "nekoanime",
     "dailymotion",
     "reddit",
     "flixgaze",
@@ -246,6 +247,8 @@ def detect_platform(url: str) -> str:
             return "dramatip"
         elif "suikora" in host:
             return "suikora"
+        elif "nekoanime" in host:
+            return "nekoanime"
         elif "flixgaze" in host:
             return "flixgaze"
         return "other"

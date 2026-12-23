@@ -66,6 +66,27 @@ SUIKORA_PATH_RE = re.compile(
     r"^/(?:([a-z]{2}(?:-[a-zA-Z]{2})?)/)?drama/([^/?#]+)(?:/(\d+))?/?$",
     re.IGNORECASE,
 )
+NEKOANIME_PATH_RE = re.compile(
+    r"^/([^/?#]+)(?:/(\d+(?:\.\d+)?))?/?$",
+    re.IGNORECASE,
+)
+NEKOANIME_RESERVED_SLUGS = {
+    "terms",
+    "privacy",
+    "directorio",
+    "animes",
+    "login",
+    "register",
+    "contacto",
+    "calendario",
+    "emision",
+    "peliculas",
+    "ovas",
+    "assets",
+    "nekomedia",
+    "buscar",
+    "search",
+}
 MIN_VALID_EPISODE_BYTES = 500_000
 
 def _mp4_needs_faststart_remux(file_path: Path) -> bool:
@@ -280,6 +301,7 @@ def validate_url(url: str) -> bool:
         'dramatip.net',
         'dramaboxdb.com',
         'suikora.com',
+        'nekoanime.mx',
     }
     trusted_exact_hosts = {
         'youtu.be',
@@ -516,6 +538,7 @@ def get_platform_folder(platform: str) -> str:
         "dramatip": "dramatip",
         "dramabox": "dramabox",
         "suikora": "suikora",
+        "nekoanime": "nekoanime",
         "instagram": "instagram",
         "dailymotion": "dailymotion",
         "reddit": "reddit",
@@ -584,6 +607,12 @@ def extract_series_slug(url: str, platform: str) -> str | None:
             if match:
                 _, slug, _ = match.groups()
                 return _normalize_slug(slug)
+        elif platform == "nekoanime":
+            match = NEKOANIME_PATH_RE.match(path)
+            if match:
+                slug, _ = match.groups()
+                if slug.lower() not in NEKOANIME_RESERVED_SLUGS:
+                    return _normalize_slug(slug)
     except Exception:
         pass
     return None
@@ -958,6 +987,269 @@ def _resolve_suikora_stream(url: str) -> tuple[str, dict[str, str], str]:
     )
 
 
+def _format_episode_number(ep: int | float | str) -> str:
+    """Format episode number for filenames (01..99 for ints, plain string for decimals like 12.5)."""
+    if isinstance(ep, int):
+        return f"{ep:02d}"
+    if isinstance(ep, float) and ep.is_integer():
+        return f"{int(ep):02d}"
+    return str(ep)
+
+
+def _parse_nekoanime_episode_number(raw: int | float | str) -> int | float:
+    val = float(raw)
+    return int(val) if val.is_integer() else val
+
+
+def _nekoanime_post_form(opener, url: str, netloc: str, fields: dict[str, str]) -> dict:
+    boundary = "----WebKitFormBoundaryNekoAnimeBot77"
+    body = (
+        b"".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8")
+            for k, v in fields.items()
+        )
+        + f"--{boundary}--\r\n".encode("utf-8")
+    )
+    req = Request(
+        safe_quote_url(url),
+        data=body,
+        headers={
+            "User-Agent": DEFAULT_USER_AGENT,
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": safe_quote_url(url),
+            "Origin": f"https://{netloc}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+    with opener.open(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def get_nekoanime_series_info(url: str) -> dict | None:
+    """Extracts series metadata and list of all available episodes from a NekoAnime URL."""
+    parsed = urlparse(url)
+    match = NEKOANIME_PATH_RE.match(parsed.path)
+    if not match:
+        return None
+
+    raw_slug, ep_match = match.groups()
+    if not raw_slug or raw_slug.lower() in NEKOANIME_RESERVED_SLUGS:
+        return None
+
+    netloc = (parsed.netloc or "nekoanime.mx").lower()
+    series_url = f"https://{netloc}/{raw_slug}/"
+
+    try:
+        html = _fetch_text(series_url)
+    except Exception as e:
+        logger.error(f"Error consultando página de NekoAnime ({series_url}): {e}")
+        return None
+
+    li_match = re.search(r"var\s+li\s*=\s*(\[\[.*?\]\])\s*;", html, re.S)
+    if not li_match:
+        return None
+
+    try:
+        raw_episodes = json.loads(li_match.group(1))
+    except Exception as e:
+        logger.error(f"Error parseando lista de episodios de NekoAnime ({series_url}): {e}")
+        return None
+
+    if not isinstance(raw_episodes, list) or not raw_episodes:
+        return None
+
+    episodes: list[int | float] = []
+    chapters: dict[int | float, dict] = {}
+    for entry in raw_episodes:
+        if not isinstance(entry, list) or len(entry) < 2:
+            continue
+        try:
+            ep_num = _parse_nekoanime_episode_number(entry[1])
+        except (TypeError, ValueError):
+            continue
+        if ep_num not in chapters:
+            episodes.append(ep_num)
+            chapters[ep_num] = {
+                "id": entry[0],
+                "episode": ep_num,
+                "thumb": entry[2] if len(entry) > 2 else "",
+            }
+
+    if not episodes:
+        return None
+
+    episodes.sort()
+
+    title_match = re.search(
+        r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.I,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']',
+        html,
+        re.I,
+    )
+    if title_match:
+        title = re.sub(r"\s*[-|]\s*NekoAnime.*$", "", title_match.group(1), flags=re.I).strip()
+    else:
+        title = raw_slug.replace("-", " ").title()
+
+    poster_match = re.search(
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.I,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+        html,
+        re.I,
+    )
+    poster_url = poster_match.group(1).strip() if poster_match else ""
+    if poster_url.startswith("//"):
+        poster_url = f"https:{poster_url}"
+
+    safe_slug = _normalize_slug(raw_slug)
+    current_ep = _parse_nekoanime_episode_number(ep_match) if ep_match else None
+
+    return {
+        "platform": "nekoanime",
+        "book_id": safe_slug,
+        "slug": safe_slug,
+        "raw_slug": raw_slug,
+        "lang": "es",
+        "title": title,
+        "poster_url": poster_url,
+        "episodes": episodes,
+        "total_episodes": len(episodes),
+        "chapters": chapters,
+        "series_url": series_url,
+        "current_episode": current_ep,
+        "netloc": netloc,
+    }
+
+
+def _resolve_nekoanime_episode_stream(
+    netloc: str,
+    slug: str,
+    raw_slug: str,
+    episode: int | float,
+) -> tuple[str, dict[str, str], str]:
+    ep_path = str(int(episode)) if isinstance(episode, float) and episode.is_integer() else str(episode)
+    ep_url = f"https://{netloc}/{raw_slug}/{ep_path}/"
+
+    cj = http.cookiejar.CookieJar()
+    opener = build_opener(HTTPCookieProcessor(cj))
+    req = Request(
+        safe_quote_url(ep_url),
+        headers={
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": f"https://{netloc}/{raw_slug}/",
+        },
+    )
+    with opener.open(req, timeout=20) as resp:
+        html = resp.read().decode("utf-8", errors="replace")
+
+    nekocode_match = re.search(
+        r'<meta[^>]+property=["\']nekocode["\'][^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.I,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']nekocode["\']',
+        html,
+        re.I,
+    )
+    if not nekocode_match:
+        raise ValueError(f"No se encontró el token nekocode para el episodio {ep_path} en NekoAnime.")
+
+    nekocode = nekocode_match.group(1).strip()
+    info = _nekoanime_post_form(
+        opener,
+        ep_url,
+        netloc,
+        {"FirstGet": "true", "InfoApi": "true", "nekocode": nekocode},
+    )
+    servers_raw = info.get("servers")
+    servers = json.loads(servers_raw) if isinstance(servers_raw, str) else (servers_raw or [])
+    random_api_key = (info.get("randomApiKey") or "").strip()
+
+    if not servers or not random_api_key:
+        raise ValueError(f"No hay servidores disponibles para el episodio {ep_path} en NekoAnime.")
+
+    stream_url = ""
+    for srv in servers:
+        if not isinstance(srv, list) or len(srv) < 3:
+            continue
+        try:
+            media = _nekoanime_post_form(
+                opener,
+                ep_url,
+                netloc,
+                {
+                    "srvid": str(srv[2]),
+                    "src": str(srv[0]),
+                    "nekocode": random_api_key,
+                },
+            )
+        except Exception as e:
+            logger.warning(f"Error consultando servidor {srv[0]} de NekoAnime para ep {ep_path}: {e}")
+            continue
+
+        if media.get("local") and media.get("server") and media.get("id"):
+            sl = media.get("slash", "/")
+            stream_url = (
+                f"{media['server']}{sl}{media['type']}{sl}"
+                f"{media['id']}{sl}{media['numbercod']}{sl}{media['session']}{sl}"
+            )
+            break
+
+    if not stream_url:
+        raise ValueError(f"No se pudo obtener el stream HLS/MP4 para el episodio {ep_path} en NekoAnime.")
+
+    cookie_header = "; ".join(f"{c.name}={c.value}" for c in cj)
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": f"https://{netloc}/",
+        "Origin": f"https://{netloc}",
+    }
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+
+    safe_slug = _normalize_slug(slug)
+    ep_label = _format_episode_number(episode)
+    custom_title = f"{safe_slug} - S01E{ep_label}"
+    return stream_url, headers, custom_title
+
+
+def _resolve_nekoanime_stream(url: str) -> tuple[str, dict[str, str], str]:
+    parsed = urlparse(url)
+    match = NEKOANIME_PATH_RE.match(parsed.path)
+    if not match:
+        raise ValueError(
+            "URL de NekoAnime no válida. Formato esperado: https://nekoanime.mx/<slug>/ o .../<num>/"
+        )
+
+    raw_slug, ep_match = match.groups()
+    if not raw_slug or raw_slug.lower() in NEKOANIME_RESERVED_SLUGS:
+        raise ValueError(
+            "URL de NekoAnime no válida. Formato esperado: https://nekoanime.mx/<slug>/ o .../<num>/"
+        )
+
+    netloc = (parsed.netloc or "nekoanime.mx").lower()
+    if ep_match:
+        episode: int | float = _parse_nekoanime_episode_number(ep_match)
+    else:
+        info = get_nekoanime_series_info(url)
+        episode = info["episodes"][0] if info and info.get("episodes") else 1
+
+    return _resolve_nekoanime_episode_stream(
+        netloc=netloc,
+        slug=_normalize_slug(raw_slug),
+        raw_slug=raw_slug,
+        episode=episode,
+    )
+
+
 def _ensure_series_poster(
     series_base_dir: Path,
     poster_url: str | None = None,
@@ -1026,6 +1318,7 @@ async def download_series(
         "dramatip": "dramatip.net",
         "dramabox": "dramaboxdb.com",
         "suikora": "suikora.com",
+        "nekoanime": "nekoanime.mx",
     }
     netloc = series_info.get("netloc", default_netlocs.get(platform, "dramatip.net"))
     book_id = series_info.get("book_id")
@@ -1052,7 +1345,8 @@ async def download_series(
     loop = asyncio.get_running_loop()
 
     for ep in episodes:
-        target_name = f"{safe_slug} - S01E{ep:02d}.mp4"
+        ep_label = _format_episode_number(ep)
+        target_name = f"{safe_slug} - S01E{ep_label}.mp4"
         target_path = series_dir / target_name
 
         candidate_paths = [
@@ -1129,6 +1423,13 @@ async def download_series(
                     episode=ep,
                     chapters=chapters,
                     cookie_header=series_info.get("cookie_header", ""),
+                )
+            elif platform == "nekoanime":
+                stream_url, headers, custom_title = _resolve_nekoanime_episode_stream(
+                    netloc=netloc,
+                    slug=safe_slug,
+                    raw_slug=raw_slug,
+                    episode=ep,
                 )
             else:
                 stream_url, headers, custom_title = _resolve_dramatip_episode_stream(
@@ -1222,6 +1523,8 @@ def _prepare_download_target(url: str) -> tuple[str, dict[str, str], str | None]
         return _resolve_dramabox_stream(url)
     if host == "suikora.com" or host.endswith(".suikora.com"):
         return _resolve_suikora_stream(url)
+    if host == "nekoanime.mx" or host.endswith(".nekoanime.mx"):
+        return _resolve_nekoanime_stream(url)
     return url, {}, None
 
 
@@ -1485,6 +1788,8 @@ def _build_ytdlp_options(
         or parsed_host.endswith(".dailymotion.com")
         or parsed_host == "dai.ly"
         or parsed_host.endswith(".dai.ly")
+        or parsed_host == "nekoanime.mx"
+        or parsed_host.endswith(".nekoanime.mx")
     )
     if outtmpl:
         ydl_opts["outtmpl"] = outtmpl
