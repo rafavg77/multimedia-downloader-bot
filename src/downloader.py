@@ -1404,62 +1404,78 @@ async def download_series(
                 except Exception:
                     pass
 
-            if platform == "dramabox":
-                stream_url, headers, custom_title = _resolve_dramabox_episode_stream(
-                    netloc=netloc,
-                    book_id=book_id,
-                    slug=safe_slug,
-                    raw_slug=raw_slug,
-                    lang=lang,
-                    episode=ep,
-                    chapters=chapters,
-                )
-            elif platform == "suikora":
-                stream_url, headers, custom_title = _resolve_suikora_episode_stream(
-                    netloc=netloc,
-                    slug=safe_slug,
-                    raw_slug=raw_slug,
-                    lang=lang,
-                    episode=ep,
-                    chapters=chapters,
-                    cookie_header=series_info.get("cookie_header", ""),
-                )
-            elif platform == "nekoanime":
-                stream_url, headers, custom_title = _resolve_nekoanime_episode_stream(
-                    netloc=netloc,
-                    slug=safe_slug,
-                    raw_slug=raw_slug,
-                    episode=ep,
-                )
-            else:
-                stream_url, headers, custom_title = _resolve_dramatip_episode_stream(
-                    netloc=netloc,
-                    book_id=book_id,
-                    slug=slug,
-                    lang=lang,
-                    episode=ep,
-                )
-            outtmpl = f"{safe_dir}/{custom_title}.%(ext)s"
+            last_err: Exception | None = None
+            custom_title = f"{safe_slug} - S01E{ep_label}"
+            for attempt in range(1, 4):
+                try:
+                    if platform == "dramabox":
+                        stream_url, headers, custom_title = _resolve_dramabox_episode_stream(
+                            netloc=netloc,
+                            book_id=book_id,
+                            slug=safe_slug,
+                            raw_slug=raw_slug,
+                            lang=lang,
+                            episode=ep,
+                            chapters=chapters,
+                        )
+                    elif platform == "suikora":
+                        stream_url, headers, custom_title = _resolve_suikora_episode_stream(
+                            netloc=netloc,
+                            slug=safe_slug,
+                            raw_slug=raw_slug,
+                            lang=lang,
+                            episode=ep,
+                            chapters=chapters,
+                            cookie_header=series_info.get("cookie_header", ""),
+                        )
+                    elif platform == "nekoanime":
+                        stream_url, headers, custom_title = _resolve_nekoanime_episode_stream(
+                            netloc=netloc,
+                            slug=safe_slug,
+                            raw_slug=raw_slug,
+                            episode=ep,
+                        )
+                    else:
+                        stream_url, headers, custom_title = _resolve_dramatip_episode_stream(
+                            netloc=netloc,
+                            book_id=book_id,
+                            slug=slug,
+                            lang=lang,
+                            episode=ep,
+                        )
+                    outtmpl = f"{safe_dir}/{custom_title}.%(ext)s"
 
-            def ep_hook(info: dict) -> None:
-                if not progress_callback:
-                    return
-                st = info.get("status")
-                total_b = info.get("total_bytes") or info.get("total_bytes_estimate")
-                down_b = info.get("downloaded_bytes") or 0
-                pct = int(down_b * 100 / total_b) if total_b else 0
-                if st == "finished":
-                    pct = 100
-                payload = {
-                    "episode": ep,
-                    "total_episodes": total,
-                    "percent": pct,
-                    "completed_count": successful_count,
-                    "status": st,
-                }
-                asyncio.run_coroutine_threadsafe(progress_callback(payload), loop)
+                    def ep_hook(info: dict) -> None:
+                        if not progress_callback:
+                            return
+                        st = info.get("status")
+                        total_b = info.get("total_bytes") or info.get("total_bytes_estimate")
+                        down_b = info.get("downloaded_bytes") or 0
+                        pct = int(down_b * 100 / total_b) if total_b else 0
+                        if st == "finished":
+                            pct = 100
+                        payload = {
+                            "episode": ep,
+                            "total_episodes": total,
+                            "percent": pct,
+                            "completed_count": successful_count,
+                            "status": st,
+                        }
+                        asyncio.run_coroutine_threadsafe(progress_callback(payload), loop)
 
-            await asyncio.to_thread(_run_ytdlp_download, stream_url, outtmpl, headers, ep_hook)
+                    await asyncio.to_thread(_run_ytdlp_download, stream_url, outtmpl, headers, ep_hook)
+                    last_err = None
+                    break
+                except Exception as attempt_err:
+                    last_err = attempt_err
+                    if attempt < 3:
+                        logger.warning(
+                            f"Reintentando capítulo {ep} de {slug} (intento {attempt + 1}/3) tras error: {attempt_err}"
+                        )
+                        await asyncio.sleep(3 * attempt)
+
+            if last_err is not None:
+                raise last_err
 
             ep_path = None
             if target_path.exists() and target_path.stat().st_size > 0:
@@ -1781,6 +1797,9 @@ def _build_ytdlp_options(
         "http_headers": headers or {},
         "quiet": True,
         "no_warnings": True,
+        "socket_timeout": 45,
+        "retries": 5,
+        "fragment_retries": 10,
     }
     parsed_host = (urlparse(url).netloc or "").lower()
     skip_cookies = (
